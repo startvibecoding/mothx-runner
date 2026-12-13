@@ -1,0 +1,128 @@
+# AGENTS.md
+
+Guidance for AI coding agents working in this repository. Read this before exploring or editing code.
+
+## 项目快照
+
+- **mothx-runner**：跨平台命令沙盒 + 执行器，覆盖 macOS / Linux / FreeBSD / OpenBSD / NetBSD / DragonFly BSD / Windows。
+- **目的只有两件事**：① 让 agent 更顺地执行（shell 语义与用户习惯不变、失败可归因、被拒后有明确出路、提示预算极小）；② 控制 agent 的影响范围（把"能写哪里、能跑多久、进程树多大"变成可声明、可强制、可观测的策略）。
+- **定位**：文件系统写作用域 + 进程树收敛 + 诚实标注的边界，**不是通用安全边界**。
+- **形态**：SDK（Go 库 `runner/`，进程内接入）+ CLI（`cmd/mothx-runner`，JSON 接入）双外壳，共享同一套语义。
+- **状态**：**P0、P1 已实现并通过测试**，P3 的 Linux landlock 回退、P4 的审计日志与资源限制也已实现（PolicyIR、平台链与协商、`ConfinedArgv` 接缝、执行器、任务级延续性、提权编排、审计、shim + rlimit、公开 SDK、CLI、doctor、selftest）；后端目前是 Linux bwrap、macOS Seatbelt 与 none，Windows/BSD 后端在 P2/P3。
+- **语言**：Go（与 mothx 主仓同栈）。最终选型确认见设计文档 §13 第 1 条（是否引入 cgo、helper 分发与签名）。
+- **与 mothx 的关系**：mothx（`github.com/oschina/mothx`）通过 SDK 进程内接入；其他语言 / 其他 agent 通过 CLI + JSON 接入。
+
+## 动手前必读
+
+- **设计文档（唯一设计真源）**：`docs/notes/20261213-sandbox-executor-design.md`
+- **调研报告（只作证据与先例，不要照抄）**：`docs/notes/sandbox-shell-调研报告.md`（Codex / Claude sandbox-runtime / Gemini CLI / DeepSeek Harness 等源码级调研）。设计文档 §3.1 列出了我们与各家的关键差异 —— 引用业界方案时写清"为什么我们不同"，不要把别人的字段名、清单、退出码直接搬过来。
+- **引用约定**：文档里的 `报告 §x.y` 指调研报告；未加前缀的 `§N` 指设计文档。
+
+## 不可违背的原则（改动前先对照）
+
+1. **策略即数据**：策略以结构化数据传给 helper / 后端，**绝不**拼成命令行片段或 shell 字符串。
+2. **接缝唯一**：后端只产出 `ConfinedArgv`（改写后的 argv + `enforcement` + `denialSignatures` + `runnerFailureRules` + limits + 匿名文件 + 清理钩子 + 降级 + 归因 tag）。shell 执行器与审批层不得懂平台方言；CLI 只是 SDK 的 JSON 外壳，**不允许第二套逻辑**。
+3. **诚实标注**：`enforcement` 必须自报 `full` / `partial` 并列缺口；不允许把 partial 说成 full，不允许因为 partial 就静默降级到无沙箱；结果固定携带 `network: not-isolated`。
+4. **安全目标的边界**：要的是**程序意义上的安全**（不乱删乱改、不越界写、不做持久化注入、不经等价 root 的功能通道逃逸、进程树收敛），**不追求个人信息保密** —— 读默认全开且只读；凭据掩码默认关；不做网络隔离；`readScope` 不实现。
+5. **强制 deny 集只针对"写"与"功能通道"**，默认处置是 `read-only`；容器 socket 用 `mask`、容器二进制用 `deny-exec`；home 下的条目仅在 home / socket 目录被显式加入可写集时才生成。
+6. **提示预算**：沙箱内零提示；只在三类窄集合上问（越过/削弱边界、不可逆外部副作用、命中强制 deny）；不新增命令黑名单式审批；被拒 → **提权申请**（严格更宽、审批先于执行、单次有效、拒绝即终态并告知模型不要绕过）是正常路径。
+7. **任务级延续性由任务上下文承载，不由 shell 进程承载**：默认不保留长驻 shell；scratch / cache / cwd / env / 模式 / deny 刷新 / 后台 job 的语义见 §5.5。
+8. **平台事实需我方复验**：设计文档里标注"平台事实，需我方 CI 复验"的（Windows SID 与 restricting list 行为、default DACL 管道修复、Store 执行别名 reparse point、PowerShell 退出码语义、macOS `log stream` 归因可行性）**不要当既定结论**，验证后再固化。
+9. **失败契约**：runner 自身失败**不启动子进程**，输出固定前缀结构化错误 + 专用退出码（建议 125，避开 126/127）；进程退出码不传命令退出码（命令退出码在结果里）。
+10. **不引入第三条执行路径**；迁移期允许新旧双实现并存，但必须配契约测试并写明删除条件。
+
+## 平台与 Shell 要点
+
+- **平台链**：Linux `bwrap → landlock → none`（P0/P1 实际是 `bwrap → none`，landlock 在 P3）；macOS `sandbox-exec` 写作用域 profile；OpenBSD `unveil + pledge`（必须含 `inet`）；FreeBSD `jail / capsicum`；Windows 受限令牌 + DACL + 低完整性 + **Job Object**。
+- **不做环境识别**（WSL / 容器 / gVisor / 受限 AppArmor）：一律"真实 profile 探测 + 平台链回退"，探测失败即 fail-closed 并给出可操作原因。WSL2 就是 Linux，没有特殊分支。
+- **Windows shell 链**：`pwsh.exe`(7) → `powershell.exe`(5.1) → 内嵌 busybox `sh` → `cmd.exe`。不做方言检测、不做方言改写；需要 POSIX 宿主时调用方显式标记 `requirePOSIX`。
+- **PowerShell 专项**（§7.3.1）：`-NoProfile -NonInteractive`；退出码必须显式 `exit $LASTEXITCODE`；引号/换行/非 ASCII 用 `-EncodedCommand`；候选链是纯函数、探测用 `lstat`、探测异常即 false；命令特征提取不得调用真实 PowerShell 求值。
+- **多工作区根** `workspaceRoots[]`：1..N 个、模式统一决定读写、沙箱内保持宿主原路径、**不设数量上限**（但 `doctor` 与执行记录要暴露根数量与首次挂载/传播耗时）。
+- **读默认全开**意味着"读被拒"不是用例；测试要验证的是"可读且不可写"。
+
+## 目录结构
+
+```
+mothx-runner/
+  runner/                  # 公开 Go SDK（Request / Policy / Result / Runner / Task）+ doctor + selftest
+  cmd/mothx-runner/        # CLI：exec / doctor / selftest / version
+  internal/model/          # SDK 与内部实现共享的值类型（公开包以别名再导出）
+  internal/policy/         # PolicyIR、路径规范化、冲突检测、强制 deny 集与处置
+  internal/capability/     # 能力模型、平台链、协商与降级
+  internal/shell/          # 候选链、方言表、探针、参数构造、PowerShell 编码
+  internal/confine/        # ConfinedArgv 接缝与 Backend 接口
+  internal/env/            # 子进程环境构建（必要变量、非交互注入、消息语言归一化）
+  internal/task/           # 任务上下文：scratch/cache/cwd/env/模式，落盘与清扫
+  internal/exec/           # 执行器：进程树、IO 限流、超时、异步进程
+  internal/backend/        # 平台链注册
+    none/                  # 不设防后端
+    linuxbwrap/            # bubblewrap 写作用域 profile
+    seatbelt/              # macOS sandbox-exec 写作用域 profile
+  docs/notes/
+```
+
+`runner/` 是唯一的公开 API 边界；`internal/*` 不得被外部导入，公开包也不得在签名里出现内部类型。
+
+## 工作方式
+
+- **改设计先改文档**：任何与设计文档冲突的实现都要先更新设计文档，并在文档顶部追加 `v2.x 修订` 条目（不修改历史条目）。
+- **按阶段推进**：
+  - P0：PolicyIR + 平台链/协商 + `ConfinedArgv` 接缝 + 执行器 + 最小任务级 scratch + 公开 SDK + CLI 骨架（`exec` / `doctor` / `selftest`）+ Linux（bwrap 极简 profile）与 macOS（写作用域 profile）。
+  - P1：Shell 层、`doctor`、`enforcement`/降级结构化上报、强制 deny 集、提权编排、任务级延续性。
+  - P2：Windows（确定性 SID 受限令牌 + 低完整性 + DACL + Job Object；PowerShell → busybox → cmd 链）。
+  - P3：Linux landlock 回退、OpenBSD unveil+pledge、FreeBSD jail/capsicum。
+  - P4：可选加固（seccomp + 两阶段自举）、违规归因、资源限制、PTY、审计日志。
+  - P5（可选）：凭据掩码 opt-in、`session`/`process` 作用域、虚拟命令翻译。
+- **每阶段验收**：适用子集的逃逸用例集 + `mothx-runner selftest`；并确认"没有引入第三条执行路径"。
+- **构建与测试**：
+  - `go build ./...`、`go vet ./...`、`gofmt -l .`（必须无输出）
+  - `go test ./...`；涉及并发与进程生命周期的包用 `go test -race ./internal/exec/ ./internal/policy/ ./runner/`
+  - 跨平台编译校验：`GOOS=darwin go build ./...`、`GOOS=windows go build ./...`、`GOOS=freebsd go build ./...`
+  - 端到端验证入口：`go run ./cmd/mothx-runner doctor` 与 `go run ./cmd/mothx-runner selftest`（逃逸用例集，CI 在各平台虚拟机里跑同一份）
+- **验证环境**：Linux / macOS 用原生 runner；FreeBSD / OpenBSD / NetBSD / DragonFly 用 **QEMU 虚拟机**；Windows 用 QEMU 或原生 runner。统一入口是 `doctor` + `selftest`（JSON 报告）。
+
+## 实现要点（踩过的坑，改动前先看）
+
+- **消息语言必须固定**：拒绝检测靠匹配命令打印的 errno 文本，而它是本地化的（中文 locale 会把 `Read-only file system` 变成"只读文件系统"，签名直接失效）。`internal/env` 因此丢弃 `LC_ALL`（其值保留到 `LANG`）并固定 `LC_MESSAGES=C`；字符编码不受影响，调用方可用 env overlay 覆盖。
+- **沙箱内的 `/tmp` 是任务 scratch 挂载点**：宿主 `/tmp` 下未显式绑定的路径在沙箱内不可见，写入落在 scratch 里。写"写根目录之上"这类用例时，工作区不能放在 `/tmp` 下（selftest 会自动挑 `/var/tmp` 之类的基目录）。
+- **deny 覆盖必须排在可写根之后**：bwrap 挂载按目标路径长度排序，父先于子；顺序错了等于没限制。
+- **CLI 的 JSON 输出是文本**：SDK 的 `Stdout`/`Stderr` 是原始字节（Go 会编码成 base64），CLI 侧转成 UTF-8 字符串，非 UTF-8 时给 `stdoutBase64` / `stderrBase64` 字段。
+- **进程退出码不传命令退出码**：CLI 用 0 表示 runner 正常完成、125 表示 runner 自身失败、1 表示 selftest 有失败、2 表示用法错误；命令退出码在结果里。
+- **bwrap 不支持 `deny-exec`**：需要 seccomp，属 P4 可选加固；此时结果自报 `partial` 并列缺口，不要假装完整。
+- **单候选链不探测**：探测有副作用且没有仲裁对象，把"不可用"推迟到执行期 fail-closed；`doctor` 不受此约束，它探测全部候选。
+- **提权编排的硬约束**（`runner/escalation.go`）：只允许严格更宽（strict → standard → none）、审批先于执行、授权单次有效、拒绝即终态并**持久化到任务状态**（同一命令在无新授权时保持 denied）、统一拒绝标记 `[sandbox: denied under <mode> mode]`。理由与成对约束在执行期校验，不写进工具 schema。
+- **CLI 提权由调用方决定**：请求里的 `escalation.approved` 就是审批结果；没有 `--task-id` 时拒绝提权，因为拒绝记录需要落盘。
+- **审计只记键名**：`internal/audit` 的记录里环境变量只有 `envKeys`，值永远不写；记录还包含后端、模式、enforcement 与缺口、可写根、是否被拒、是否启动器失败。审计失败不得影响命令路径（JSONL sink 忽略写错误）。
+- **资源限制必须走 shim**：runner 不能限制自己，`prlimit(2)` 与已 fork 的子进程有竞态；`mothx-runner shim -- <target...>` 施加 rlimit 后 `exec` 目标。spec 走环境变量、exec 前删除。helper 缺失（`--helper` 或 `PATH` 里的 `mothx-runner`）时降级为 `resource-limits-unavailable`，**不能静默忽略**。`RLIMIT_NPROC` 统计真实用户的全部进程。
+- **landlock 的已知限制**（实现确认）：同一 layer 内规则取并集，无法表达"可写根内部的只读挖洞"，所以 landlock 只能提供写作用域；治理文件只读与 `mask` 必须报 `partial` 并列缺口（`deny-entries`），不能假装完整。它需要 shim helper，缺 helper 时该后端不可用。
+- **能力协商分必需/偏好**：写作用域是必需（缺了才跳过/拒绝），`deny` 与 `deny-exec` 是偏好（缺了记为 gap 并降为 `partial`，在 `require` 模式下才拒绝）。这样 landlock 这类"只能覆盖一部分"的后端才有意义。
+- **有命令在跑时拒绝删除任务**：`Close(true)` / `DeleteTask` 在 `active > 0` 时返回 `ErrBusy`（否则 scratch 会在运行中的命令脚下被 unlink）。结束用 `job.Wait()` 后再删。
+- **清扫是显式的**：`SweepTasks(olderThan)` / `doctor --sweep 72h`；不要按 mtime 自动清扫（长命令不更新状态文件），有活跃命令时清扫返回 `ErrBusy`。
+- **启动失败也要审计**：prepare/exec.Start 失败会写一条 `Reason=launch-failed` 的审计记录，不能因为没有输出就静默。
+- **异步提权**：`StartEscalated` 与同步版共享校验与单次消费。
+- **deny 扫描剪枝**：`node_modules`/`vendor`/`.venv`/`target`/`dist`/`build`/`.cache` 等不下降；剪枝目录内的嵌套仓库不被覆盖（已声明）。扫描上限 20000。
+- **任务策略不可静默替换**：`Task(id, policy)` 在策略结构（根/额外可写/deny/模式/protectGit/env 模式）不一致时返回 `ErrTaskPolicyMismatch`；换策略用 `DeleteTask`（CLI `--reset`）。工作目录与环境覆盖是可变的，不属于策略身份。
+- **`mode=none` 优先于 `failMode`**：显式不设防时不再要求后端强制任何维度，直接选 none 后端。
+- **`TMPDIR` 必须在沙箱内**：宿主 `TMPDIR` 可能指向沙箱里只读的路径。串行命令 `TMPDIR=/tmp`（任务 scratch），并发命令 `/tmp/cmd-<tag>`（宿主 `<scratch>/cmd-<tag>`）。
+- **符号链接治理路径**：`.git`/`.mcp.json`/根级启动文件是符号链接时，只有目标仍在根内才保护；指向根外的不跟随。
+- **strict 模式必须显式 ro-bind 工作区根**：scratch 绑在 `/tmp`，会遮住宿主 `/tmp`；根若在 `/tmp` 下，strict（根不参与可写绑定）会看不见它，`--chdir` 失败。标准模式因根已 bind 不受影响。
+- **shell 吞信号**：`bash -c 'kill -TERM $$'` 是 `exited(143)`，不是 `signaled`；只有无 shell 中介或被外部信号杀死才是 `signaled`。不要把 143 当 runner bug。
+- **`Denied` 是启发式**：普通权限错误也匹配 errno 方言；不能单凭它断定"沙箱造成"。精确归因留给 P4 的日志/eBPF 通道。
+- **`--unshare-user` 的 uid**：非 root 调用者映射为自身 uid（不是 0）；`--cap-drop ALL` 后 `CapEff` 为 0，宿主 pid 在沙箱内不可见。
+
+## 明确不做的事
+
+- 不做网络隔离、不做域名 allowlist 与本机代理。
+- 不做读限制（`readScope` 仅预留字段）、不默认开启凭据掩码、不做 MITM 代理替换。
+- 不做命令风险判定与审批（上层职责）。
+- 不把持久 shell 作为默认；不做 `session` / `process` 作用域（后置可选）。
+- 不为工作区根设数量上限、不静默截断。
+- 不在其他语言做 SDK 绑定（CLI 接入即可）。
+- 不把 seccomp / 两阶段自举放进 MVP（属 P4 可选加固）。
+- 不在文档或注释里写"照抄某家"；业界方案只作证据，取舍理由从本项目约束推导。
+
+## 文档约定
+
+- `docs/notes/` 下用"日期 + 主题"命名（如 `20261213-sandbox-executor-design.md`）。
+- 设计文档顶部维护 `v2.x 修订` 列表：只追加，不改写历史条目。
+- 引用调研报告时写 `报告 §x.y`，避免与设计文档自身章节混淆。

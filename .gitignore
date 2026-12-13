@@ -1,0 +1,12 @@
+# build output
+/mothx-runner
+/mothx-runner.exe
+/dist/
+
+# test artifacts
+*.test
+*.out
+coverage.txt
+
+# editor / OS noise
+.DS_Store

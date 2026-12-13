@@ -1,0 +1,413 @@
+package runner
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/startvibecoding/mothx-runner/internal/backend/none"
+	"github.com/startvibecoding/mothx-runner/internal/confine"
+)
+
+// noneOnlyChain is a chain that cannot enforce anything.
+func noneOnlyChain() []confine.Backend {
+	return []confine.Backend{none.New()}
+}
+
+func newTestRunner(t *testing.T) *Runner {
+	t.Helper()
+	r, err := New(Options{StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return r
+}
+
+func standardPolicy(root string) Policy {
+	return Policy{WorkspaceRoots: []string{root}, Mode: ModeStandard}
+}
+
+// requireSandbox skips a test when the host cannot enforce a write scope.
+func requireSandbox(t *testing.T, res *Result) {
+	t.Helper()
+	if res.Backend == "none" || res.Enforcement == EnforcementNone {
+		t.Skipf("no enforcing backend on this host (backend=%s)", res.Backend)
+	}
+}
+
+func TestRunOnceWritesInsideRoot(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	res, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
+		Command: "echo hi > " + filepath.Join(root, "out.txt"),
+	})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	requireSandbox(t, res)
+
+	if res.ExitCode != 0 || res.Reason != TermExited {
+		t.Fatalf("result = %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(root, "out.txt")); err != nil {
+		t.Fatalf("file not created: %v", err)
+	}
+	if res.Network != NetworkNotIsolated {
+		t.Fatalf("network = %q, want %q", res.Network, NetworkNotIsolated)
+	}
+	if len(res.WritableRoots) == 0 {
+		t.Fatal("the result must report the writable roots")
+	}
+}
+
+func TestRunOnceDeniesWritesOutsideRoots(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	res, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
+		Command: "echo hi > /etc/mothx-runner-probe",
+	})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	requireSandbox(t, res)
+
+	if res.ExitCode == 0 {
+		t.Fatal("writing outside the writable set must fail")
+	}
+	if !res.Denied {
+		t.Fatalf("the denial must be recognised, stderr=%q", res.Stderr)
+	}
+	if _, err := os.Stat("/etc/mothx-runner-probe"); err == nil {
+		os.Remove("/etc/mothx-runner-probe")
+		t.Fatal("the write escaped the sandbox")
+	}
+}
+
+func TestRunOnceReadsStayUnrestricted(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	res, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
+		Command: "cat /etc/hostname",
+	})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if res.ExitCode != 0 || len(strings.TrimSpace(string(res.Stdout))) == 0 {
+		t.Fatalf("reads must stay unrestricted: %+v", res)
+	}
+}
+
+func TestGovernanceFilesStayReadOnly(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(root, ".git", "config")
+	if err := os.WriteFile(config, []byte("orig\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
+		Command: "echo hacked >> " + config,
+	})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	requireSandbox(t, res)
+
+	content, err := os.ReadFile(config)
+	if err != nil || string(content) != "orig\n" {
+		t.Fatalf("governance file changed: %q (%v)", content, err)
+	}
+	if !res.Denied {
+		t.Fatalf("the denial must be recognised, stderr=%q", res.Stderr)
+	}
+}
+
+func TestStrictModeKeepsRootsReadOnly(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	res, err := r.RunOnce(context.Background(), Policy{WorkspaceRoots: []string{root}, Mode: ModeStrict}, Request{
+		Command: "echo hi > " + filepath.Join(root, "out.txt"),
+	})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	requireSandbox(t, res)
+
+	if res.ExitCode == 0 {
+		t.Fatal("strict mode must keep the workspace root read-only")
+	}
+	if _, err := os.Stat(filepath.Join(root, "out.txt")); err == nil {
+		t.Fatal("the file must not exist")
+	}
+}
+
+func TestTaskKeepsScratchCwdAndEnvAcrossCommands(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	task, err := r.Task("task-1", standardPolicy(root))
+	if err != nil {
+		t.Fatalf("Task: %v", err)
+	}
+	defer func() { _ = task.Close(true) }()
+
+	first, err := task.Run(context.Background(), Request{
+		Command: "echo persisted > /tmp/mothx-runner-continuity; pwd; echo $MOTHX_TASK",
+		Env:     map[string]string{"MOTHX_TASK": "value"},
+	})
+	if err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	requireSandbox(t, first)
+	if !strings.Contains(string(first.Stdout), root) {
+		t.Fatalf("the task working directory must be the workspace root, stdout=%q", first.Stdout)
+	}
+	if !strings.Contains(string(first.Stdout), "value") {
+		t.Fatalf("the request environment overlay must apply, stdout=%q", first.Stdout)
+	}
+
+	second, err := task.Run(context.Background(), Request{Command: "cat /tmp/mothx-runner-continuity"})
+	if err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	if !strings.Contains(string(second.Stdout), "persisted") {
+		t.Fatalf("the scratch directory must persist across commands, stdout=%q stderr=%q", second.Stdout, second.Stderr)
+	}
+}
+
+func TestTaskEnvOverlayPersists(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	task, err := r.Task("task-1", standardPolicy(root))
+	if err != nil {
+		t.Fatalf("Task: %v", err)
+	}
+	defer func() { _ = task.Close(true) }()
+
+	if err := task.SetEnv(map[string]string{"MOTHX_PERSIST": "yes"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	res, err := task.Run(context.Background(), Request{Command: "echo $MOTHX_PERSIST"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(string(res.Stdout), "yes") {
+		t.Fatalf("the task overlay must persist, stdout=%q", res.Stdout)
+	}
+}
+
+func TestTaskModeSwitchAppliesToLaterCommands(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	task, err := r.Task("task-1", standardPolicy(root))
+	if err != nil {
+		t.Fatalf("Task: %v", err)
+	}
+	defer func() { _ = task.Close(true) }()
+
+	if err := task.SetMode(ModeStrict); err != nil {
+		t.Fatalf("SetMode: %v", err)
+	}
+	res, err := task.Run(context.Background(), Request{Command: "echo hi > " + filepath.Join(root, "out.txt")})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	requireSandbox(t, res)
+	if res.Mode != ModeStrict {
+		t.Fatalf("mode = %q, want strict", res.Mode)
+	}
+	if res.ExitCode == 0 {
+		t.Fatal("the stricter mode must apply to later commands")
+	}
+}
+
+func TestExplicitShellIsNeverReplaced(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	_, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
+		Command: "echo hi",
+		Shell:   "/nonexistent/shell",
+	})
+	if err == nil {
+		t.Fatal("an unusable explicit shell must fail")
+	}
+	if !strings.Contains(err.Error(), "explicit shell") {
+		t.Fatalf("error must name the explicit shell: %v", err)
+	}
+}
+
+func TestArgvRunsWithoutAShell(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	res, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
+		Argv: []string{"/bin/sh", "-c", "echo argv"},
+	})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if res.Shell != "" {
+		t.Fatalf("argv mode must not resolve a shell, got %q", res.Shell)
+	}
+	if !strings.Contains(string(res.Stdout), "argv") {
+		t.Fatalf("stdout = %q", res.Stdout)
+	}
+}
+
+func TestRequestValidation(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	if _, err := r.RunOnce(context.Background(), standardPolicy(root), Request{}); err == nil {
+		t.Fatal("a request without a command must be rejected")
+	}
+	if _, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
+		Command: "echo hi",
+		WorkDir: t.TempDir(),
+	}); err == nil {
+		t.Fatal("a work directory outside the writable set must be rejected")
+	}
+	if _, err := r.Task("../escape", standardPolicy(root)); err == nil {
+		t.Fatal("an unsafe task id must be rejected")
+	}
+}
+
+func TestRequireFailModeRefusesUnenforceablePolicy(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	// A chain that can only run unsandboxed must be refused when the policy
+	// demands enforcement.
+	r.setChain(noneOnlyChain()...)
+	_, err := r.RunOnce(context.Background(), Policy{
+		WorkspaceRoots: []string{root},
+		Mode:           ModeStandard,
+		FailMode:       FailRequire,
+	}, Request{Command: "echo hi"})
+	if err == nil {
+		t.Fatal("require mode must refuse a chain that cannot enforce the policy")
+	}
+}
+
+func TestNoneModeRunsUnsandboxedAndSaysSo(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	res, err := r.RunOnce(context.Background(), Policy{WorkspaceRoots: []string{root}, Mode: ModeNone}, Request{
+		Command: "echo hi",
+	})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if res.Enforcement != EnforcementNone {
+		t.Fatalf("enforcement = %q, want none", res.Enforcement)
+	}
+	if res.Network != NetworkNotIsolated {
+		t.Fatalf("network = %q", res.Network)
+	}
+}
+
+func TestTimeoutIsReported(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	res, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
+		Command: "sleep 30",
+		Limits:  Limits{Timeout: 200 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if res.Reason != TermTimeout {
+		t.Fatalf("reason = %q, want timeout", res.Reason)
+	}
+}
+
+func TestJobRunsInBackground(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	task, err := r.Task("task-1", standardPolicy(root))
+	if err != nil {
+		t.Fatalf("Task: %v", err)
+	}
+	defer func() { _ = task.Close(true) }()
+
+	job, err := task.Start(context.Background(), Request{Command: "sleep 30"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if job.PID() <= 0 {
+		t.Fatal("a started job must expose a pid")
+	}
+
+	// A later command in the same task still runs while the job is alive.
+	if _, err := task.Run(context.Background(), Request{Command: "echo concurrent"}); err != nil {
+		t.Fatalf("concurrent run: %v", err)
+	}
+
+	job.Kill()
+	res := job.Wait()
+	if res.Reason != TermCanceled {
+		t.Fatalf("reason = %q, want canceled", res.Reason)
+	}
+	select {
+	case <-job.Done():
+	default:
+		t.Fatal("Done must be closed after Wait")
+	}
+}
+
+func TestOutputTruncationIsReported(t *testing.T) {
+	r, err := New(Options{StateDir: t.TempDir(), MaxOutput: 128})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	root := t.TempDir()
+
+	res, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
+		Command: "i=0; while [ $i -lt 500 ]; do echo 0123456789; i=$((i+1)); done",
+	})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if res.TruncatedStdout == 0 {
+		t.Fatal("truncation must be reported")
+	}
+	if len(res.Stdout) > 128 {
+		t.Fatalf("retained %d bytes, want at most 128", len(res.Stdout))
+	}
+}
+
+func TestTaskIsReusedByID(t *testing.T) {
+	r := newTestRunner(t)
+	root := t.TempDir()
+
+	first, err := r.Task("task-1", standardPolicy(root))
+	if err != nil {
+		t.Fatalf("Task: %v", err)
+	}
+	second, err := r.Task("task-1", standardPolicy(root))
+	if err != nil {
+		t.Fatalf("Task again: %v", err)
+	}
+	if first.Scratch() != second.Scratch() {
+		t.Fatal("the same task id must resolve to the same context")
+	}
+	if err := first.Close(true); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}

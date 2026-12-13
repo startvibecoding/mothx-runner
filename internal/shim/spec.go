@@ -1,0 +1,174 @@
+// Package shim applies process limits in a short-lived helper process that
+// then becomes the target command.
+//
+// Limits have to be in place before the command starts. Applying them from
+// the runner would limit the runner itself, and prlimit(2) races with a child
+// that has already forked. A helper that sets the limits and then execs the
+// target is race-free and leaves no extra process behind.
+package shim
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+)
+
+// SpecEnv is the environment variable that carries the spec to the shim. The
+// shim removes it before exec, so it never reaches the command.
+const SpecEnv = "MOTHX_RUNNER_SHIM_SPEC"
+
+// Spec is what the shim applies before exec.
+type Spec struct {
+	RLimits []RLimit `json:"rlimits,omitempty"`
+	// NoNewPrivs makes setuid binaries ineffective for the command.
+	NoNewPrivs bool `json:"noNewPrivs,omitempty"`
+	// Landlock restricts writes to an explicit set of roots. It is
+	// allow-list only: a path outside the roots is denied, and there is no
+	// way to carve a read-only hole inside an allowed root.
+	Landlock *LandlockSpec `json:"landlock,omitempty"`
+}
+
+// LandlockSpec is the write scope for a landlock layer.
+type LandlockSpec struct {
+	// WriteRoots are the only hierarchies that may be written. Reads are
+	// not handled, so they stay unrestricted everywhere.
+	WriteRoots []string `json:"writeRoots,omitempty"`
+}
+
+// RLimit is one resource limit.
+type RLimit struct {
+	// Resource is one of: nofile, fsize, cpu, as, nproc, core.
+	Resource string `json:"resource"`
+	Soft     uint64 `json:"soft"`
+	Hard     uint64 `json:"hard"`
+}
+
+// Empty reports whether the spec would do nothing. A landlock layer with no
+// write roots is deliberately not empty: it means "deny every write".
+func (s Spec) Empty() bool {
+	return len(s.RLimits) == 0 && !s.NoNewPrivs && s.Landlock == nil
+}
+
+// knownResources are the resource names the spec language accepts. Whether a
+// platform can enforce them is a separate question, answered by Apply.
+var knownResources = []string{"nofile", "fsize", "cpu", "as", "nproc", "core"}
+
+// KnownResources lists the supported resource names.
+func KnownResources() []string { return append([]string{}, knownResources...) }
+
+func isKnownResource(name string) bool {
+	for _, known := range knownResources {
+		if known == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Validate checks that every limit names a supported resource and is
+// self-consistent.
+func (s Spec) Validate() error {
+	for _, limit := range s.RLimits {
+		if !isKnownResource(limit.Resource) {
+			return fmt.Errorf("unknown resource %q (known: %v)", limit.Resource, knownResources)
+		}
+		if limit.Soft > limit.Hard {
+			return fmt.Errorf("resource %s: soft limit %d exceeds hard limit %d", limit.Resource, limit.Soft, limit.Hard)
+		}
+	}
+	if s.Landlock != nil {
+		for _, root := range s.Landlock.WriteRoots {
+			if root == "" || root[0] != '/' {
+				return fmt.Errorf("landlock write root %q must be an absolute path", root)
+			}
+		}
+	}
+	return nil
+}
+
+// Encode renders the spec for the environment variable.
+func (s Spec) Encode() (string, error) {
+	if err := s.Validate(); err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return "", fmt.Errorf("encode shim spec: %w", err)
+	}
+	return string(raw), nil
+}
+
+// Decode parses a spec.
+func Decode(raw string) (Spec, error) {
+	var spec Spec
+	if raw == "" {
+		return spec, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+		return spec, fmt.Errorf("parse shim spec: %w", err)
+	}
+	if err := spec.Validate(); err != nil {
+		return spec, err
+	}
+	return spec, nil
+}
+
+// SpecFromEnv reads the spec from the environment.
+func SpecFromEnv() (Spec, error) { return Decode(os.Getenv(SpecEnv)) }
+
+// Wrap returns the argv that runs the helper shim and then the target.
+//
+// The helper is addressed as "<helper> shim -- <target...>" so that a single
+// binary can serve both the runner and the shim.
+func Wrap(helper string, spec Spec, target []string) ([]string, error) {
+	if helper == "" {
+		return nil, errors.New("no shim helper path")
+	}
+	if len(target) == 0 {
+		return nil, errors.New("no target argv")
+	}
+	if _, err := spec.Encode(); err != nil {
+		return nil, err
+	}
+	argv := make([]string, 0, len(target)+3)
+	argv = append(argv, helper, "shim", "--")
+	return append(argv, target...), nil
+}
+
+// ResolveHelper locates the binary that implements the shim.
+//
+// Resource limits and landlock both need a helper process: the runner must
+// not restrict itself, and the restrictions have to be in place before the
+// command starts.
+func ResolveHelper(path string) (string, error) {
+	if path != "" {
+		info, err := os.Stat(path)
+		if err != nil {
+			return "", fmt.Errorf("helper %s: %w", path, err)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("helper %s is a directory", path)
+		}
+		return path, nil
+	}
+	resolved, err := exec.LookPath("mothx-runner")
+	if err != nil {
+		return "", fmt.Errorf("mothx-runner helper not found in PATH: %w", err)
+	}
+	return resolved, nil
+}
+
+// CleanEnv returns the environment without the spec variable, for the exec.
+func CleanEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	prefix := SpecEnv + "="
+	for _, entry := range env {
+		if len(entry) >= len(prefix) && entry[:len(prefix)] == prefix {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
