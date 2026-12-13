@@ -24,6 +24,8 @@
 - v2.17 修订（实现进度）：**landlock 后端已实现**（Linux L2，经 shim 施加；只给写作用域 + 只读 carve-out 缺口）；链变为 `bwrap → landlock → none`；能力协商改为**必需（写作用域）+ 偏好（deny/deny-exec）**——偏好的缺失记为 gap 而不是跳过后端
 - v2.18 修订（Linux 充分性测试）：补了一组真实 bwrap 行为测试（退出码/信号、stdin、流分离与截断、多根、rename/硬链接、pid ns 与 capability、locale、unicode 路径、嵌套仓库 deny 刷新、cwd/模式切换、rlimit、fork 炸弹、linger 孙进程、并发、异步 job、网络可达），并修掉一个真实 bug（strict 模式下 scratch 覆盖 /tmp 会隐藏 /tmp 下的工作区根）
 - v2.19 修订（Linux 修复第二批）：①治理路径若是符号链接，只在目标仍在根内时保护；②任务策略身份化（用已有 task id + 不同策略 → 报错，新增 `DeleteTask` / CLI `--reset`）；③`mode=none` 不再受 `failMode=require` 影响；④`TMPDIR` 始终指向沙箱内（并发命令用 `/tmp/cmd-<id>` 私有子目录）
+- v2.20 修订（实现进度：Windows P2）：**windows-token 后端已实现** —— 确定性 `S-1-4` SID、write-restricted token（`WRITE_RESTRICTED | DISABLE_MAX_PRIVILEGE`）、restricting list（logon SID + Everyone + 写 SID）、default DACL 合并写 SID、写 ACE 与 deny ACE 的传播、Job Object（`KILL_ON_JOB_CLOSE` + 进程/内存/CPU 上限，不设 breakaway）；由 shim helper 以扩展 `CreateProcessAsUser` 启动（Windows 无 exec）。实现期确认一条与低完整性有关的约束：**默认保持 medium 完整性**，因为降到 Low 会因强制标签阻断对既有 medium 工作区文件的写入，而把工作区标签降到 Low 需要 `SeSecurityPrivilege`；该缺口与硬链接别名、读不设防一起自报 `partial`，Low 作为显式 opt-in 保留。平台事实仍需 Windows CI 复验
+- v2.21 修订（Windows 实测回写）：在真实 Windows 主机上跑通 `windows-token` 的 `selftest` 扩展集（17 passed / 0 failed / 2 skipped：network 与已知 hardlink 缺口）。新增并通过：multi-root、deny-exec（通过 PATH 注入假 `docker.exe` 验证 deny ACE）、Unicode/空格/大小写路径、父进程与 `start /b` 孙进程的 Job 收敛；hardlink-alias 在 Windows 与 Linux 上都被实测确认（skip 自报，不当作通过）。实测确认：Job Object 能同时收敛直接目标和孙进程；deny-exec 生效；ACL 首次传播后后续命令跳过重复施加。发现一条环境事实：该主机上 tasker serve 的 PATH 为空，沙盒内裸 `cmd.exe`/`ping` 不可解析；PATH 完全由 runner 父环境传入（符合 §8.4 的约定），selftest 改用绝对 `COMSPEC`/System32 路径，真实使用应在启动 serve 前提供正常 PATH 或用任务 env 显式补 PATH；另外 Windows 上 `policy.Canonical` 现调用 `GetLongPathNameW` 展开 8.3 短名（否则 PATH 扫描得到的 `ADMINI~1\...\docker.exe` 与长路径写根 containment 失配，deny-exec 会漏项）。用 Linux 交叉编译的 Windows 测试二进制实测 runner / shim / windows-token / exec / policy / shell / winsid / task / env / CLI 共 10 个包全部 PASS。网络实测：在沙盒内用 runner exec 连接 127.0.0.1:9，返回 actively refused（而不是 access denied），确认未被切断；gotest/build/vet 因该主机无 Go 工具链、--source 又指向纯二进制目录而未运行，单元测试改用交叉编译的 Windows 测试二进制；随后在 Windows 上安装 Go 1.26.1 并把源码解压到 `D:\usr\mothx-runner\src`，`go test ./...` / `go vet ./...` / `go build ./...` 全部通过。另用 shim 级 spec 验证 `mask`：受保护文件读取返回 `READ_DENIED:拒绝访问`，测试后已清理 mask 目录
 
 ## v2 变更摘要
 
@@ -626,6 +628,14 @@ runner
 - **`enforcement: partial` 必须自报已知缺口**：NTFS 硬链接可把授权文件别名到工作区外、读操作不受限、被其他 AppContainer 用 package SID 加过 ACL 的树低完整性子进程读不了。三条都要在结果与 UI 里可见（§14）。
 - **失败契约自定义**：runner 任何一步失败都**不启动子进程**，输出带固定前缀的结构化错误（如 `mothx-runner/sandbox: <detail>`），并使用**专用退出码**（建议 125，避开 126/127 这两个 shell 语义码）；原始 NTSTATUS / errno 放进结构化字段，不做截断重映射。这条规则作为 `runnerFailureRules` 数据返回（§4.2 第 9 条）。
 - **与业界方案的差异**：有实现走专用账号 + 防火墙 + 私有桌面 + session launcher（重运维）；也有实现用纯 FFI 令牌但**没有 Job Object**（进程树不收敛）。我们取中间：同用户受限令牌 + DACL + 低完整性 + **Job Object**，per-command 起步，不引入专用账号与防火墙。
+
+**实现落地（v2.20）**
+
+- 后端 `windows-token` 产出结构化 `shim.WindowsSpec`（写根 + 确定性 SID、read-only/mask/deny-exec 路径、Job 上限、完整性档位），由 `mothx-runner shim -- <target>` 执行：helper 用普通令牌改 ACL、创建 write-restricted token、合并 default DACL，再以 `CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP` 调 `CreateProcessAsUser`，分配 Job 后 `ResumeThread`。策略始终是 JSON 数据，不拼命令行。
+- restricting list 为 `logon SID + Everyone + 写 SID`；`Authenticated Users` / `INTERACTIVE` / `LOCAL` 不进入 restricting list，从而封住 C 盘根 `AU:(AD)` 与 Public 目录的写授权。
+- 默认**不降完整性**（保持 medium）：Low 令牌会因强制标签拒绝写入既有 medium 工作区文件，而给工作区降标签需要 `SeSecurityPrivilege`。写作用域由 write-restricted SID + DACL 承担；`integrity-not-low` 与硬链接别名、读不设防、AppContainer ACL 树的兼容性一起写入 `EnforcementGaps`，结果始终是 `partial`。
+- deny carveout：`.git/hooks` 与 `.mothx` 缺失时由主机侧预创建目录；其余缺失文件不虚构，记为 `deny-carveout-absent`。
+- 已知实现限制：ACE 首次传播按树遍历（`maxACLEntries` 有上限，超限 fail-closed）；runner 若已处于不允许嵌套的 Job Object，Job 分配会失败并 fail-closed；这些都需要 Windows CI 实测后收紧。
 
 **L2 AppContainer + Job Object**
 - 更强的边界：独立 SID、对象访问受 ACL 约束。但 AppContainer **默认无网络能力**，与"当前阶段不隔离网络"的要求冲突（需要额外授予 `INTERNET_CLIENT`）—— 这是它不适合作为默认后端的又一个理由。

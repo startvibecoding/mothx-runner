@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -134,6 +135,9 @@ func TestUnknownShellEnvIsIgnored(t *testing.T) {
 }
 
 func TestResolveFallsBackAndReportsDegradations(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("executable-bit validation is Unix-specific")
+	}
 	dir := t.TempDir()
 	good := filepath.Join(dir, "sh")
 	if err := os.WriteFile(good, []byte("#!/bin/sh\n"), 0o755); err != nil {
@@ -223,6 +227,9 @@ func TestResolveRequirePOSIXFailsWithoutPOSIXShell(t *testing.T) {
 }
 
 func TestProbeVerdictIsCached(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("executable-bit validation is Unix-specific")
+	}
 	dir := t.TempDir()
 	shellPath := filepath.Join(dir, "sh")
 	if err := os.WriteFile(shellPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
@@ -335,6 +342,9 @@ func TestPowerShellEncodingRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(decoded, "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }") {
 		t.Fatalf("payload must propagate the exit status: %q", decoded)
+	}
+	if !strings.Contains(decoded, "if (-not $mothxOk) { exit 1 }") {
+		t.Fatalf("payload must turn cmdlet failures into a non-zero exit: %q", decoded)
 	}
 }
 

@@ -1,6 +1,8 @@
 # build output
 /mothx-runner
 /mothx-runner.exe
+/mothx-tasker
+/mothx-tasker.exe
 /dist/
 
 # test artifacts

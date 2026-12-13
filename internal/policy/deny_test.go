@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/startvibecoding/mothx-runner/internal/model"
@@ -29,8 +31,12 @@ func writeFile(t *testing.T, path string) {
 }
 
 func findEntry(entries []DenyEntry, path string) (DenyEntry, bool) {
+	canonical := path
+	if c, err := Canonical(path); err == nil {
+		canonical = c
+	}
 	for _, entry := range entries {
-		if entry.Path == path {
+		if strings.EqualFold(entry.Path, canonical) {
 			return entry, true
 		}
 	}
@@ -105,7 +111,7 @@ func TestForcedDenyNoneModeReturnsCallerEntriesOnly(t *testing.T) {
 		Deny:           []string{other},
 	})
 	entries, _ := ForcedDeny(ir)
-	if len(entries) != 1 || entries[0].Path != other {
+	if len(entries) != 1 || !strings.EqualFold(entries[0].Path, mustCanonical(t, other)) {
 		t.Fatalf("none mode must only carry caller entries, got %+v", entries)
 	}
 }
@@ -134,6 +140,7 @@ func TestForcedDenyMasksChannelInsideWritableSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 
 	root := t.TempDir()
 	ir := mustNormalize(t, Input{
@@ -158,6 +165,7 @@ func TestForcedDenySkipsChannelOutsideWritableSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 
 	root := t.TempDir()
 	ir := mustNormalize(t, Input{Mode: model.ModeStandard, WorkspaceRoots: []string{root}})
@@ -176,7 +184,11 @@ func TestForcedDenyBlocksContainerBinaryInsideWritableSet(t *testing.T) {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	binary := filepath.Join(binDir, "docker")
+	binaryName := "docker"
+	if runtime.GOOS == "windows" {
+		binaryName = "docker.exe"
+	}
+	binary := filepath.Join(binDir, binaryName)
 	if err := os.WriteFile(binary, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}

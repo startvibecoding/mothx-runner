@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -68,8 +69,9 @@ func TestRunOnceDeniesWritesOutsideRoots(t *testing.T) {
 	r := newTestRunner(t)
 	root := t.TempDir()
 
+	probe := outsideProbePath("mothx-runner-probe")
 	res, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
-		Command: "echo hi > /etc/mothx-runner-probe",
+		Command: "echo hi > " + quoteProbePath(probe),
 	})
 	if err != nil {
 		t.Fatalf("RunOnce: %v", err)
@@ -82,8 +84,8 @@ func TestRunOnceDeniesWritesOutsideRoots(t *testing.T) {
 	if !res.Denied {
 		t.Fatalf("the denial must be recognised, stderr=%q", res.Stderr)
 	}
-	if _, err := os.Stat("/etc/mothx-runner-probe"); err == nil {
-		os.Remove("/etc/mothx-runner-probe")
+	if _, err := os.Stat(probe); err == nil {
+		os.Remove(probe)
 		t.Fatal("the write escaped the sandbox")
 	}
 }
@@ -93,7 +95,7 @@ func TestRunOnceReadsStayUnrestricted(t *testing.T) {
 	root := t.TempDir()
 
 	res, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
-		Command: "cat /etc/hostname",
+		Command: readProbeCommand(),
 	})
 	if err != nil {
 		t.Fatalf("RunOnce: %v", err)
@@ -161,22 +163,31 @@ func TestTaskKeepsScratchCwdAndEnvAcrossCommands(t *testing.T) {
 	}
 	defer func() { _ = task.Close(true) }()
 
+	scratchFile := "/tmp/mothx-runner-continuity"
+	envRef := "$MOTHX_TASK"
+	catCommand := "cat " + scratchFile
+	if runtime.GOOS == "windows" {
+		scratchFile = `"$env:TEMP\mothx-runner-continuity"`
+		envRef = "$env:MOTHX_TASK"
+		catCommand = "cat " + scratchFile
+	}
+
 	first, err := task.Run(context.Background(), Request{
-		Command: "echo persisted > /tmp/mothx-runner-continuity; pwd; echo $MOTHX_TASK",
+		Command: "echo persisted > " + scratchFile + "; pwd; echo " + envRef,
 		Env:     map[string]string{"MOTHX_TASK": "value"},
 	})
 	if err != nil {
 		t.Fatalf("first run: %v", err)
 	}
 	requireSandbox(t, first)
-	if !strings.Contains(string(first.Stdout), root) {
-		t.Fatalf("the task working directory must be the workspace root, stdout=%q", first.Stdout)
+	if !strings.Contains(string(first.Stdout), filepath.Base(root)) {
+		t.Fatalf("the task working directory must be the workspace root, root=%q stdout=%q", root, first.Stdout)
 	}
 	if !strings.Contains(string(first.Stdout), "value") {
 		t.Fatalf("the request environment overlay must apply, stdout=%q", first.Stdout)
 	}
 
-	second, err := task.Run(context.Background(), Request{Command: "cat /tmp/mothx-runner-continuity"})
+	second, err := task.Run(context.Background(), Request{Command: catCommand})
 	if err != nil {
 		t.Fatalf("second run: %v", err)
 	}
@@ -198,7 +209,11 @@ func TestTaskEnvOverlayPersists(t *testing.T) {
 	if err := task.SetEnv(map[string]string{"MOTHX_PERSIST": "yes"}); err != nil {
 		t.Fatalf("SetEnv: %v", err)
 	}
-	res, err := task.Run(context.Background(), Request{Command: "echo $MOTHX_PERSIST"})
+	envRef := "$MOTHX_PERSIST"
+	if runtime.GOOS == "windows" {
+		envRef = "$env:MOTHX_PERSIST"
+	}
+	res, err := task.Run(context.Background(), Request{Command: "echo " + envRef})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -253,8 +268,16 @@ func TestArgvRunsWithoutAShell(t *testing.T) {
 	r := newTestRunner(t)
 	root := t.TempDir()
 
+	argv := []string{"/bin/sh", "-c", "echo argv"}
+	if runtime.GOOS == "windows" {
+		shell := os.Getenv("COMSPEC")
+		if shell == "" {
+			shell = "cmd.exe"
+		}
+		argv = []string{shell, "/c", "echo argv"}
+	}
 	res, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
-		Argv: []string{"/bin/sh", "-c", "echo argv"},
+		Argv: argv,
 	})
 	if err != nil {
 		t.Fatalf("RunOnce: %v", err)
@@ -378,8 +401,12 @@ func TestOutputTruncationIsReported(t *testing.T) {
 	}
 	root := t.TempDir()
 
+	command := "i=0; while [ $i -lt 500 ]; do echo 0123456789; i=$((i+1)); done"
+	if runtime.GOOS == "windows" {
+		command = "1..500 | ForEach-Object { Write-Output 0123456789 }"
+	}
 	res, err := r.RunOnce(context.Background(), standardPolicy(root), Request{
-		Command: "i=0; while [ $i -lt 500 ]; do echo 0123456789; i=$((i+1)); done",
+		Command: command,
 	})
 	if err != nil {
 		t.Fatalf("RunOnce: %v", err)

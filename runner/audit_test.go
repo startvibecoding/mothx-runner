@@ -97,8 +97,9 @@ func TestAuditRecordsDenials(t *testing.T) {
 	}
 	root := t.TempDir()
 
+	probe := outsideProbePath("mothx-runner-audit-probe")
 	res, err := r.RunOnce(context.Background(), Policy{WorkspaceRoots: []string{root}, Mode: ModeStandard}, Request{
-		Command: "echo x > /etc/mothx-runner-audit-probe",
+		Command: "echo x > " + quoteProbePath(probe),
 	})
 	if err != nil {
 		t.Fatalf("RunOnce: %v", err)

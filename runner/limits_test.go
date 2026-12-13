@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,9 @@ func buildHelper(t *testing.T) string {
 			return
 		}
 		path := filepath.Join(dir, "mothx-runner")
+		if runtime.GOOS == "windows" {
+			path += ".exe"
+		}
 		cmd := exec.Command("go", "build", "-o", path, "../cmd/mothx-runner")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			helperErr = err
@@ -77,6 +81,9 @@ func TestShimSpecMapping(t *testing.T) {
 }
 
 func TestResourceLimitsAreApplied(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("nofile/fsize are Unix rlimits; Windows uses Job Objects and does not map them")
+	}
 	helper := buildHelper(t)
 	r, err := New(Options{StateDir: t.TempDir(), HelperPath: helper})
 	if err != nil {
@@ -111,6 +118,9 @@ func TestResourceLimitsAreApplied(t *testing.T) {
 }
 
 func TestFileSizeLimitStopsLargeWrites(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fsize is a Unix rlimit; Windows has no Job Object equivalent")
+	}
 	helper := buildHelper(t)
 	r, err := New(Options{StateDir: t.TempDir(), HelperPath: helper})
 	if err != nil {
@@ -137,6 +147,9 @@ func TestFileSizeLimitStopsLargeWrites(t *testing.T) {
 }
 
 func TestShimSpecIsNotLeakedToTheCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("nofile is a Unix rlimit; Windows uses Job Objects")
+	}
 	helper := buildHelper(t)
 	r, err := New(Options{StateDir: t.TempDir(), HelperPath: helper})
 	if err != nil {

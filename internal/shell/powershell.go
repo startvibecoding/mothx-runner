@@ -17,7 +17,9 @@ func PowerShellPayload(command string) string {
 	var b strings.Builder
 	b.WriteString("$global:LASTEXITCODE = $null\n")
 	b.WriteString(command)
-	b.WriteString("\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\n")
+	b.WriteString("\n$mothxOk = $?\n")
+	b.WriteString("if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\n")
+	b.WriteString("if (-not $mothxOk) { exit 1 }\n")
 	return b.String()
 }
 

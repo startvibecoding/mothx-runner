@@ -11,6 +11,15 @@ import (
 	"github.com/startvibecoding/mothx-runner/internal/policy"
 )
 
+func mustCanonical(t *testing.T, path string) string {
+	t.Helper()
+	canonical, err := policy.Canonical(path)
+	if err != nil {
+		t.Fatalf("Canonical(%q): %v", path, err)
+	}
+	return canonical
+}
+
 func newTask(t *testing.T, stateDir, id string, in policy.Input) *Task {
 	t.Helper()
 	task, err := Open(stateDir, id)
@@ -135,7 +144,7 @@ func TestMutationsPersist(t *testing.T) {
 	if state.Env["B"] != "2" {
 		t.Fatalf("env = %v", state.Env)
 	}
-	if state.Cwd != root {
+	if state.Cwd != mustCanonical(t, root) {
 		t.Fatalf("cwd = %q, want %q", state.Cwd, root)
 	}
 }
@@ -150,7 +159,7 @@ func TestPolicyInputRoundTrip(t *testing.T) {
 	})
 
 	in := task.PolicyInput()
-	if len(in.WorkspaceRoots) != 1 || in.WorkspaceRoots[0] != root {
+	if len(in.WorkspaceRoots) != 1 || in.WorkspaceRoots[0] != mustCanonical(t, root) {
 		t.Fatalf("workspace roots = %v", in.WorkspaceRoots)
 	}
 	if in.ScratchDir != task.Scratch() {

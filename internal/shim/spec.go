@@ -13,6 +13,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+
+	"github.com/startvibecoding/mothx-runner/internal/winsid"
 )
 
 // SpecEnv is the environment variable that carries the spec to the shim. The
@@ -28,6 +31,39 @@ type Spec struct {
 	// allow-list only: a path outside the roots is denied, and there is no
 	// way to carve a read-only hole inside an allowed root.
 	Landlock *LandlockSpec `json:"landlock,omitempty"`
+	// Windows asks the shim to launch the target under a write-restricted
+	// token, a low integrity level, DACL grants/denies and a Job Object.
+	// Windows has no exec, so the shim becomes a launcher here rather than
+	// merely applying limits and exec'ing.
+	Windows *WindowsSpec `json:"windows,omitempty"`
+}
+
+// WindowsSpec is the data the Windows shim needs to build the token, the
+// ACLs and the Job Object. It is policy data, never a command line.
+type WindowsSpec struct {
+	// WriteRoots are the only hierarchies the restricted token may write.
+	WriteRoots []WindowsWriteRoot `json:"writeRoots,omitempty"`
+	// ReadOnly paths get a deny-write ACE, including inherited descendants.
+	ReadOnly []string `json:"readOnly,omitempty"`
+	// Mask paths get a deny-all ACE (read and write).
+	Mask []string `json:"mask,omitempty"`
+	// DenyExec paths get a deny-execute ACE.
+	DenyExec []string `json:"denyExec,omitempty"`
+	// MaxProcs becomes the Job Object active-process limit.
+	MaxProcs uint32 `json:"maxProcs,omitempty"`
+	// MemoryBytes becomes the Job Object process-memory limit.
+	MemoryBytes uint64 `json:"memoryBytes,omitempty"`
+	// CPUSeconds becomes the Job Object per-process user-time limit.
+	CPUSeconds uint64 `json:"cpuSeconds,omitempty"`
+	// Integrity is "low" (default), "untrusted", or "medium" (no change).
+	Integrity string `json:"integrity,omitempty"`
+}
+
+// WindowsWriteRoot pairs a writable path with the deterministic SID that the
+// backend derived for it.
+type WindowsWriteRoot struct {
+	Path string `json:"path"`
+	SID  string `json:"sid"`
 }
 
 // LandlockSpec is the write scope for a landlock layer.
@@ -48,7 +84,7 @@ type RLimit struct {
 // Empty reports whether the spec would do nothing. A landlock layer with no
 // write roots is deliberately not empty: it means "deny every write".
 func (s Spec) Empty() bool {
-	return len(s.RLimits) == 0 && !s.NoNewPrivs && s.Landlock == nil
+	return len(s.RLimits) == 0 && !s.NoNewPrivs && s.Landlock == nil && s.Windows == nil
 }
 
 // knownResources are the resource names the spec language accepts. Whether a
@@ -82,6 +118,36 @@ func (s Spec) Validate() error {
 		for _, root := range s.Landlock.WriteRoots {
 			if root == "" || root[0] != '/' {
 				return fmt.Errorf("landlock write root %q must be an absolute path", root)
+			}
+		}
+	}
+	if s.Landlock != nil && s.Windows != nil {
+		return errors.New("landlock and windows restrictions are mutually exclusive")
+	}
+	if s.Windows != nil {
+		if err := s.Windows.validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *WindowsSpec) validate() error {
+	if w.Integrity != "" && w.Integrity != "low" && w.Integrity != "untrusted" && w.Integrity != "medium" {
+		return fmt.Errorf("windows integrity %q must be low, untrusted or medium", w.Integrity)
+	}
+	for _, root := range w.WriteRoots {
+		if root.Path == "" || !filepath.IsAbs(root.Path) {
+			return fmt.Errorf("windows write root %q must be an absolute path", root.Path)
+		}
+		if err := winsid.Validate(root.SID); err != nil {
+			return fmt.Errorf("windows write root %q: %w", root.Path, err)
+		}
+	}
+	for _, group := range [][]string{w.ReadOnly, w.Mask, w.DenyExec} {
+		for _, path := range group {
+			if path == "" || !filepath.IsAbs(path) {
+				return fmt.Errorf("windows deny path %q must be an absolute path", path)
 			}
 		}
 	}

@@ -3,10 +3,20 @@ package policy
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/startvibecoding/mothx-runner/internal/model"
 )
+
+func mustCanonical(t *testing.T, path string) string {
+	t.Helper()
+	canonical, err := Canonical(path)
+	if err != nil {
+		t.Fatalf("Canonical(%q): %v", path, err)
+	}
+	return canonical
+}
 
 func TestNormalizeRequiresWorkspaceRoot(t *testing.T) {
 	if _, err := Normalize(Input{Mode: model.ModeStandard}); err == nil {
@@ -55,7 +65,7 @@ func TestNormalizeExpandsRelativePathsAndDedupes(t *testing.T) {
 	if len(ir.WorkspaceRoots) != 2 {
 		t.Fatalf("workspace roots = %v, want two unique entries", ir.WorkspaceRoots)
 	}
-	if ir.WorkspaceRoots[1] != filepath.Join(root, "sub") {
+	if ir.WorkspaceRoots[1] != filepath.Join(mustCanonical(t, root), "sub") {
 		t.Fatalf("relative root not expanded: %v", ir.WorkspaceRoots)
 	}
 	if len(ir.ExtraWritable) != 1 {
@@ -103,7 +113,7 @@ func TestNormalizeTaskCwd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Normalize: %v", err)
 	}
-	if ir.TaskCwd != root {
+	if ir.TaskCwd != mustCanonical(t, root) {
 		t.Fatalf("default task cwd = %q, want %q", ir.TaskCwd, root)
 	}
 
@@ -127,6 +137,9 @@ func TestNormalizeTaskCwd(t *testing.T) {
 }
 
 func TestNormalizeRejectsSymlinkedWritableRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the symlink check is deliberately skipped on Windows; junctions are common")
+	}
 	base := t.TempDir()
 	real := filepath.Join(base, "real")
 	if err := os.MkdirAll(real, 0o755); err != nil {
@@ -186,13 +199,14 @@ func TestWritableRootsPerMode(t *testing.T) {
 	}
 
 	standard := WritableRoots(build(model.ModeStandard))
-	if len(standard) != 2 || standard[0] != root || standard[1] != extra {
-		t.Fatalf("standard writable roots = %v, want [%s %s]", standard, root, extra)
+	longRoot, longExtra := mustCanonical(t, root), mustCanonical(t, extra)
+	if len(standard) != 2 || standard[0] != longRoot || standard[1] != longExtra {
+		t.Fatalf("standard writable roots = %v, want [%s %s]", standard, longRoot, longExtra)
 	}
 
 	strict := WritableRoots(build(model.ModeStrict))
-	if len(strict) != 1 || strict[0] != extra {
-		t.Fatalf("strict writable roots = %v, want [%s]", strict, extra)
+	if len(strict) != 1 || strict[0] != longExtra {
+		t.Fatalf("strict writable roots = %v, want [%s]", strict, longExtra)
 	}
 
 	if none := WritableRoots(build(model.ModeNone)); none != nil {

@@ -1,0 +1,23 @@
+# Minimal Alpine userland for exercising the Linux mothx-runner binary.
+#
+# The image deliberately contains only a shell, bubblewrap and the runner:
+# the point is to catch dependencies on a rich host rootfs (glibc, GNU
+# coreutils, a populated /usr/bin) before they reach a real deployment.
+#
+# Build via hack/podman-linux-test.sh, which supplies RUNNER_BIN.
+
+ARG ALPINE_BASE=docker.m.daocloud.io/library/alpine:3.20
+FROM ${ALPINE_BASE}
+
+ARG APK_MIRROR=https://mirrors.aliyun.com/alpine
+RUN printf '%s/v3.20/main\n%s/v3.20/community\n' "$APK_MIRROR" "$APK_MIRROR" \
+		> /etc/apk/repositories \
+	&& apk add --no-cache bash bubblewrap jq
+
+ARG RUNNER_BIN=dist/mothx-runner-linux-amd64
+COPY ${RUNNER_BIN} /usr/local/bin/mothx-runner
+RUN chmod 0755 /usr/local/bin/mothx-runner
+COPY hack/podman-linux-test/checks.sh /usr/local/bin/mothx-runner-checks
+RUN chmod 0755 /usr/local/bin/mothx-runner-checks
+
+ENTRYPOINT ["/usr/local/bin/mothx-runner"]

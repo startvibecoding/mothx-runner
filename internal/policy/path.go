@@ -25,7 +25,7 @@ func Canonical(path string) (string, error) {
 	abs = filepath.Clean(abs)
 
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved), nil
+		return canonicalOS(filepath.Clean(resolved)), nil
 	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("resolve %q: %w", abs, err)
 	}
@@ -41,7 +41,7 @@ func Canonical(path string) (string, error) {
 			for i := len(suffix) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, suffix[i])
 			}
-			return filepath.Clean(resolved), nil
+			return canonicalOS(filepath.Clean(resolved)), nil
 		}
 		next := filepath.Dir(parent)
 		if next == parent {

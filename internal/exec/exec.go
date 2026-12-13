@@ -59,6 +59,10 @@ type Options struct {
 	// Cleanup releases resources (temporary scripts, descriptors). It runs
 	// exactly once, after the process has stopped.
 	Cleanup []func()
+	// TreeContained reports that the launch mechanism itself contains the
+	// descendant tree (Windows Job Object), even though this executor cannot
+	// verify it with a Unix-style process-group kill.
+	TreeContained bool
 }
 
 // Outcome is the result of a finished process.
@@ -232,7 +236,7 @@ func (p *Process) finish(err error, reason model.TermReason) {
 		Reason:          reason,
 		Duration:        time.Since(p.started),
 		PID:             p.PID(),
-		TreeKilled:      treeKill,
+		TreeKilled:      treeKill || p.opts.TreeContained,
 		Stdout:          p.stdout.Bytes(),
 		Stderr:          p.stderr.Bytes(),
 		TruncatedStdout: p.stdout.Dropped(),

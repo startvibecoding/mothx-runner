@@ -300,6 +300,9 @@ func (t *Task) start(ctx context.Context, req Request, override *Mode) (*Job, er
 		return nil, err
 	}
 
+	treeContained := prepared.confined.Shim != nil &&
+		(prepared.confined.Shim.Windows != nil ||
+			(t.runner.opts.GOOS == "windows" && len(prepared.confined.Shim.RLimits) > 0))
 	proc, err := exec.Start(ctx, exec.Options{
 		Argv:        prepared.argv,
 		Env:         prepared.env,
@@ -312,6 +315,9 @@ func (t *Task) start(ctx context.Context, req Request, override *Mode) (*Job, er
 		GracePeriod: t.runner.opts.GracePeriod,
 		WaitDelay:   t.runner.opts.WaitDelay,
 		Cleanup:     prepared.cleanup,
+		// A Windows Job Object contains the tree even though the executor's
+		// Unix-style group kill is unavailable.
+		TreeContained: treeContained,
 	})
 	if err != nil {
 		prepared.runCleanup()
@@ -554,14 +560,12 @@ func (r *Runner) prepare(ctx context.Context, handle *task.Task, req Request, ov
 	// TMPDIR always points inside the sandbox: the host TMPDIR may name a
 	// path that is read-only there, and temporary files must survive across
 	// commands in the same task. Concurrent commands get a private subdirectory.
-	tmpPath := scratchMount
-	if concurrent && ir.ScratchDir != "" {
-		sub := filepath.Join(ir.ScratchDir, "cmd-"+tag)
-		if err := os.MkdirAll(sub, 0o700); err != nil {
-			p.runCleanup()
-			return nil, fmt.Errorf("create per-command temporary directory: %w", err)
-		}
-		tmpPath = filepath.Join(scratchMount, "cmd-"+tag)
+	// Windows has no mount namespace, so TEMP names the host scratch path
+	// directly instead of /tmp.
+	tmpPath, err := taskTempPath(r.opts.GOOS, ir.ScratchDir, tag, concurrent)
+	if err != nil {
+		p.runCleanup()
+		return nil, err
 	}
 	envOverlay := map[string]string{"TMPDIR": tmpPath, "TEMP": tmpPath, "TMP": tmpPath}
 
@@ -595,6 +599,11 @@ func (r *Runner) prepare(ctx context.Context, handle *task.Task, req Request, ov
 	}
 	return p, nil
 }
+
+// maxShimSpecBytes bounds the JSON spec passed through the environment
+// variable. The design prefers anonymous files for large payloads; until that
+// exists, an oversized spec fails closed instead of being truncated.
+const maxShimSpecBytes = 24 << 10
 
 // applyShim wraps the confined argv with the shim when the backend asked for
 // process restrictions (landlock) or the request asks for resource limits.
@@ -633,6 +642,9 @@ func (r *Runner) applyShim(p *prepared, limits Limits) error {
 	encoded, err := spec.Encode()
 	if err != nil {
 		return fmt.Errorf("shim spec: %w", err)
+	}
+	if len(encoded) > maxShimSpecBytes {
+		return fmt.Errorf("shim spec is %d bytes, over the %d-byte limit; the deny set is too large to pass through the environment", len(encoded), maxShimSpecBytes)
 	}
 	wrapped, err := shim.Wrap(helper, spec, p.argv)
 	if err != nil {
@@ -683,6 +695,32 @@ func insideAny(path string, parents []string) bool {
 		}
 	}
 	return false
+}
+
+// taskTempPath returns the path TMPDIR/TEMP/TMP should name inside the sandbox.
+//
+// Unix backends mount the task scratch at /tmp, so the environment points at
+// the mount; Windows has no mount namespace and keeps host paths, so it names
+// the host scratch directory directly.
+func taskTempPath(goos, scratchDir, tag string, concurrent bool) (string, error) {
+	mount := scratchMount
+	if goos == "windows" {
+		if scratchDir == "" {
+			return "", errors.New("a windows task needs a scratch directory")
+		}
+		mount = scratchDir
+	}
+	if !concurrent || scratchDir == "" {
+		return mount, nil
+	}
+	sub := filepath.Join(scratchDir, "cmd-"+tag)
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		return "", fmt.Errorf("create per-command temporary directory: %w", err)
+	}
+	if goos == "windows" {
+		return sub, nil
+	}
+	return filepath.Join(mount, "cmd-"+tag), nil
 }
 
 func appendUnique(list []string, values ...string) []string {

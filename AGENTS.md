@@ -8,7 +8,7 @@ Guidance for AI coding agents working in this repository. Read this before explo
 - **目的只有两件事**：① 让 agent 更顺地执行（shell 语义与用户习惯不变、失败可归因、被拒后有明确出路、提示预算极小）；② 控制 agent 的影响范围（把"能写哪里、能跑多久、进程树多大"变成可声明、可强制、可观测的策略）。
 - **定位**：文件系统写作用域 + 进程树收敛 + 诚实标注的边界，**不是通用安全边界**。
 - **形态**：SDK（Go 库 `runner/`，进程内接入）+ CLI（`cmd/mothx-runner`，JSON 接入）双外壳，共享同一套语义。
-- **状态**：**P0、P1 已实现并通过测试**，P3 的 Linux landlock 回退、P4 的审计日志与资源限制也已实现（PolicyIR、平台链与协商、`ConfinedArgv` 接缝、执行器、任务级延续性、提权编排、审计、shim + rlimit、公开 SDK、CLI、doctor、selftest）；后端目前是 Linux bwrap、macOS Seatbelt 与 none，Windows/BSD 后端在 P2/P3。
+- **状态**：**P0、P1 已实现并通过测试**，P2 的 Windows `windows-token` 后端（确定性 SID + write-restricted token + DACL + Job Object，经 shim 启动）已实现，P3 的 Linux landlock 回退、P4 的审计日志与资源限制也已实现（PolicyIR、平台链与协商、`ConfinedArgv` 接缝、执行器、任务级延续性、提权编排、审计、shim + rlimit、公开 SDK、CLI、doctor、selftest）；后端目前是 Linux bwrap/landlock、macOS Seatbelt、Windows `windows-token` 与 none。Windows 的令牌/ACL/default DACL/低完整性等平台事实仍需 Windows CI 复验（见设计文档 v2.20）。
 - **语言**：Go（与 mothx 主仓同栈）。最终选型确认见设计文档 §13 第 1 条（是否引入 cgo、helper 分发与签名）。
 - **与 mothx 的关系**：mothx（`github.com/oschina/mothx`）通过 SDK 进程内接入；其他语言 / 其他 agent 通过 CLI + JSON 接入。
 
@@ -57,7 +57,10 @@ mothx-runner/
   internal/backend/        # 平台链注册
     none/                  # 不设防后端
     linuxbwrap/            # bubblewrap 写作用域 profile
+    linuxlandlock/         # Linux landlock 写作用域回退（经 shim）
     seatbelt/              # macOS sandbox-exec 写作用域 profile
+    windows_token/         # Windows write-restricted token + DACL + Job Object
+  internal/winsid/          # Windows 确定性 S-1-4 SID 派生
   docs/notes/
 ```
 
@@ -69,7 +72,7 @@ mothx-runner/
 - **按阶段推进**：
   - P0：PolicyIR + 平台链/协商 + `ConfinedArgv` 接缝 + 执行器 + 最小任务级 scratch + 公开 SDK + CLI 骨架（`exec` / `doctor` / `selftest`）+ Linux（bwrap 极简 profile）与 macOS（写作用域 profile）。
   - P1：Shell 层、`doctor`、`enforcement`/降级结构化上报、强制 deny 集、提权编排、任务级延续性。
-  - P2：Windows（确定性 SID 受限令牌 + 低完整性 + DACL + Job Object；PowerShell → busybox → cmd 链）。
+  - P2：Windows（确定性 SID 受限令牌 + 低完整性 + DACL + Job Object；PowerShell → busybox → cmd 链）。**已实现初始版本**：`windows-token` 后端 + shim 启动器 + registry + selftest 的 Windows 命令分支；低完整性默认保持 medium（Low 会阻断既有工作区写入），作为 gap 自报。Windows selftest 已实测通过 multi-root、deny-exec、Unicode/空格/大小写路径、父进程与孙进程 Job 收敛，并确认 hardlink-alias 已知缺口；PATH 完全继承 runner 父环境（该服务实测 PATH 为空，selftest 用绝对 System32 路径）。Windows 上安装 Go 1.26.1 并将源码放到 `D:\usr\mothx-runner\src` 后，`go test ./...` / `go vet ./...` / `go build ./...` 全部通过；`mask` 经 shim spec 实测，受保护文件读取返回 `READ_DENIED`。
   - P3：Linux landlock 回退、OpenBSD unveil+pledge、FreeBSD jail/capsicum。
   - P4：可选加固（seccomp + 两阶段自举）、违规归因、资源限制、PTY、审计日志。
   - P5（可选）：凭据掩码 opt-in、`session`/`process` 作用域、虚拟命令翻译。
@@ -105,6 +108,7 @@ mothx-runner/
 - **`mode=none` 优先于 `failMode`**：显式不设防时不再要求后端强制任何维度，直接选 none 后端。
 - **`TMPDIR` 必须在沙箱内**：宿主 `TMPDIR` 可能指向沙箱里只读的路径。串行命令 `TMPDIR=/tmp`（任务 scratch），并发命令 `/tmp/cmd-<tag>`（宿主 `<scratch>/cmd-<tag>`）。
 - **符号链接治理路径**：`.git`/`.mcp.json`/根级启动文件是符号链接时，只有目标仍在根内才保护；指向根外的不跟随。
+- **Windows 8.3 短名必须展开**：`policy.Canonical` 在 Windows 调用 `GetLongPathNameW`；PATH/环境给出的短名路径（`ADMINI~1`）与长路径可写根做 containment 会失配，导致 deny-exec 等扫描漏项。
 - **strict 模式必须显式 ro-bind 工作区根**：scratch 绑在 `/tmp`，会遮住宿主 `/tmp`；根若在 `/tmp` 下，strict（根不参与可写绑定）会看不见它，`--chdir` 失败。标准模式因根已 bind 不受影响。
 - **shell 吞信号**：`bash -c 'kill -TERM $$'` 是 `exited(143)`，不是 `signaled`；只有无 shell 中介或被外部信号杀死才是 `signaled`。不要把 143 当 runner bug。
 - **`Denied` 是启发式**：普通权限错误也匹配 errno 方言；不能单凭它断定"沙箱造成"。精确归因留给 P4 的日志/eBPF 通道。

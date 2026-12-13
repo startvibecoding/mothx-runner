@@ -21,7 +21,7 @@ func TestCanonicalResolvesSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Canonical: %v", err)
 	}
-	want := filepath.Join(real, "file.txt")
+	want := filepath.Join(mustCanonical(t, real), "file.txt")
 	if got != want {
 		t.Fatalf("Canonical(%q) = %q, want %q", link, got, want)
 	}
@@ -35,8 +35,9 @@ func TestCanonicalMissingPathUsesExistingAncestor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Canonical: %v", err)
 	}
-	if got != missing {
-		t.Fatalf("Canonical(%q) = %q, want %q", missing, got, missing)
+	want := filepath.Join(mustCanonical(t, base), "a", "b", "c")
+	if got != want {
+		t.Fatalf("Canonical(%q) = %q, want %q", missing, got, want)
 	}
 }
 

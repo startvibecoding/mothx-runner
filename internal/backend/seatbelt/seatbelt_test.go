@@ -121,6 +121,9 @@ func TestCapsAndName(t *testing.T) {
 }
 
 func TestProfilesEscapeNothingBecausePathsAreParameters(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows filenames cannot contain a double quote")
+	}
 	// A path containing quotes and backslashes must survive because it is
 	// passed with -D instead of being interpolated into the profile.
 	root := t.TempDir()

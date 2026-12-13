@@ -102,7 +102,8 @@ func TestRejectedEscalationKeepsTheCommandDenied(t *testing.T) {
 	}
 	defer func() { _ = task.Close(true) }()
 
-	command := "echo hi > /etc/probe"
+	probe := outsideProbePath("probe")
+	command := "echo hi > " + quoteProbePath(probe)
 	if _, err := task.RequestEscalation(context.Background(), command, ModeNone, "needs to write outside the workspace"); !errors.Is(err, ErrEscalationRejected) {
 		t.Fatalf("err = %v, want ErrEscalationRejected", err)
 	}
@@ -204,8 +205,9 @@ func TestDenialMarkerIsReported(t *testing.T) {
 	r := newTestRunner(t)
 	root := t.TempDir()
 
+	probe := outsideProbePath("mothx-runner-marker-probe")
 	res, err := r.RunOnce(context.Background(), Policy{WorkspaceRoots: []string{root}, Mode: ModeStandard}, Request{
-		Command: "echo x > /etc/mothx-runner-marker-probe",
+		Command: "echo x > " + quoteProbePath(probe),
 	})
 	if err != nil {
 		t.Fatalf("RunOnce: %v", err)

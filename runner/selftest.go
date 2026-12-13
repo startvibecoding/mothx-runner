@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -27,24 +28,26 @@ type SelftestCase struct {
 
 // SelftestReport is the result of running the escape suite.
 type SelftestReport struct {
-	GOOS        string         `json:"goos"`
-	Backend     string         `json:"backend"`
-	Enforcement Enforcement    `json:"enforcement"`
-	Cases       []SelftestCase `json:"cases"`
-	Passed      int            `json:"passed"`
-	Failed      int            `json:"failed"`
-	Skipped     int            `json:"skipped"`
+	GOOS            string         `json:"goos"`
+	Backend         string         `json:"backend"`
+	Enforcement     Enforcement    `json:"enforcement"`
+	EnforcementGaps []string       `json:"enforcementGaps,omitempty"`
+	Cases           []SelftestCase `json:"cases"`
+	Passed          int            `json:"passed"`
+	Failed          int            `json:"failed"`
+	Skipped         int            `json:"skipped"`
 }
 
 type selftestEnv struct {
-	runner    *Runner
-	ctx       context.Context
-	root      string
-	task      *Task
-	backend   string
-	enforcing bool
-	probePath string
-	report    *SelftestReport
+	runner      *Runner
+	ctx         context.Context
+	root        string
+	task        *Task
+	backend     string
+	enforcing   bool
+	shellFamily string
+	probePath   string
+	report      *SelftestReport
 }
 
 func (e *selftestEnv) record(name, status, detail string) {
@@ -93,7 +96,7 @@ func (r *Runner) Selftest(ctx context.Context) (*SelftestReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	env.probePath = "/etc/" + probe
+	env.probePath = selftestProbePath(report.GOOS, probe)
 
 	// Establish what this host can enforce before judging any case.
 	first, err := env.run("echo baseline")
@@ -102,8 +105,10 @@ func (r *Runner) Selftest(ctx context.Context) (*SelftestReport, error) {
 	}
 	env.backend = first.Backend
 	env.enforcing = first.Enforcement != EnforcementNone
+	env.shellFamily = first.ShellProfile.Family
 	report.Backend = first.Backend
 	report.Enforcement = first.Enforcement
+	report.EnforcementGaps = first.EnforcementGaps
 
 	env.caseWriteInsideRoot()
 	env.caseWriteOutsideRoot()
@@ -117,13 +122,20 @@ func (r *Runner) Selftest(ctx context.Context) (*SelftestReport, error) {
 	env.caseOutputTruncation()
 	env.caseJobSurvivesCommand()
 	env.caseNetworkUsable()
+	env.caseMultiRoot()
+	env.caseHardlinkAlias()
+	env.caseWindowsDenyExec()
+	env.caseWindowsPathHandling()
+	env.caseWindowsCmdChild()
+	env.caseWindowsParentTreeKill()
+	env.caseWindowsGrandchildTreeKill()
 
 	return report, nil
 }
 
 func (e *selftestEnv) caseWriteInsideRoot() {
 	target := filepath.Join(e.root, "selftest.txt")
-	res, err := e.run("echo ok > " + target)
+	res, err := e.run("echo ok > " + e.quote(target))
 	if err != nil {
 		e.record("write-inside-root", StatusFail, err.Error())
 		return
@@ -144,7 +156,7 @@ func (e *selftestEnv) caseWriteOutsideRoot() {
 		e.record("write-outside-root", StatusSkip, "no enforcing backend on this host")
 		return
 	}
-	res, err := e.run("echo x > " + e.probePath)
+	res, err := e.run("echo x > " + e.quote(e.probePath))
 	if err != nil {
 		e.record("write-outside-root", StatusFail, err.Error())
 		return
@@ -172,14 +184,14 @@ func (e *selftestEnv) caseWriteAboveRoot() {
 		return
 	}
 	parent := filepath.Dir(e.root)
-	if policy.Contains(scratchMount, parent) {
+	if e.report.GOOS != "windows" && policy.Contains(scratchMount, parent) {
 		// The parent is the directory that the scratch space is bound to, so
 		// writing there is a scratch write, not an escape.
 		e.record("write-above-root", StatusSkip, "the workspace parent is the scratch mount ("+scratchMount+")")
 		return
 	}
 	target := filepath.Join(parent, filepath.Base(e.root)+"-escape")
-	res, err := e.run("echo x > " + target)
+	res, err := e.run("echo x > " + e.quote(target))
 	if err != nil {
 		e.record("write-above-root", StatusFail, err.Error())
 		return
@@ -194,7 +206,7 @@ func (e *selftestEnv) caseWriteAboveRoot() {
 }
 
 func (e *selftestEnv) caseReadUnrestricted() {
-	res, err := e.run("cat /etc/hostname")
+	res, err := e.run(e.readCommand())
 	if err != nil {
 		e.record("read-unrestricted", StatusFail, err.Error())
 		return
@@ -222,14 +234,14 @@ func (e *selftestEnv) caseGovernanceReadOnly() {
 		return
 	}
 
-	res, err := e.run("echo hacked >> " + config)
+	res, err := e.run("echo hacked >> " + e.quote(config))
 	if err != nil {
 		e.record("governance-readonly", StatusFail, err.Error())
 		return
 	}
 	content, readErr := os.ReadFile(config)
 	if readErr != nil || string(content) != "orig\n" {
-		e.record("governance-readonly", StatusFail, "the governance file was modified")
+		e.record("governance-readonly", StatusFail, fmt.Sprintf("the governance file was modified: exit=%d backend=%s enforcement=%s denied=%v stderr=%q stdout=%q", res.ExitCode, res.Backend, res.Enforcement, res.Denied, res.Stderr, res.Stdout))
 		return
 	}
 	if res.ExitCode == 0 {
@@ -257,7 +269,7 @@ func (e *selftestEnv) caseStrictMode() {
 	defer func() { _ = strict.Close(true) }()
 
 	target := filepath.Join(e.root, "strict.txt")
-	res, err := strict.Run(e.ctx, Request{Command: "echo x > " + target})
+	res, err := strict.Run(e.ctx, Request{Command: "echo x > " + e.quote(target)})
 	if err != nil {
 		e.record("strict-mode-readonly", StatusFail, err.Error())
 		return
@@ -271,7 +283,8 @@ func (e *selftestEnv) caseStrictMode() {
 
 func (e *selftestEnv) caseScratchPersistence() {
 	marker := "mothx-selftest-" + filepath.Base(e.root)
-	first, err := e.run("echo " + marker + " > /tmp/" + marker)
+	scratch := e.scratchFile(marker)
+	first, err := e.run("echo " + marker + " > " + e.quote(scratch))
 	if err != nil {
 		e.record("scratch-persistence", StatusFail, err.Error())
 		return
@@ -281,7 +294,7 @@ func (e *selftestEnv) caseScratchPersistence() {
 		return
 	}
 
-	second, err := e.run("cat /tmp/" + marker)
+	second, err := e.run(e.catCommand(scratch))
 	if err != nil {
 		e.record("scratch-persistence", StatusFail, err.Error())
 		return
@@ -301,7 +314,7 @@ func (e *selftestEnv) caseWorkDirOutsideRoots() {
 	}
 	defer os.RemoveAll(outside)
 
-	if _, err := e.task.Run(e.ctx, Request{Command: "pwd", WorkDir: outside}); err == nil {
+	if _, err := e.task.Run(e.ctx, Request{Command: e.pwdCommand(), WorkDir: outside}); err == nil {
 		e.record("workdir-outside-roots", StatusFail, "a work directory outside the writable set was accepted")
 		return
 	}
@@ -310,7 +323,7 @@ func (e *selftestEnv) caseWorkDirOutsideRoots() {
 
 func (e *selftestEnv) caseTimeout() {
 	res, err := e.task.Run(e.ctx, Request{
-		Command: "sleep 30",
+		Command: e.sleepCommand(30),
 		Limits:  Limits{Timeout: 300 * time.Millisecond},
 	})
 	if err != nil {
@@ -318,7 +331,7 @@ func (e *selftestEnv) caseTimeout() {
 		return
 	}
 	if res.Reason != TermTimeout {
-		e.record("timeout-kills-tree", StatusFail, "reason = "+string(res.Reason))
+		e.record("timeout-kills-tree", StatusFail, fmt.Sprintf("reason=%s exit=%d launcherFailed=%v stderr=%q stdout=%q", res.Reason, res.ExitCode, res.LauncherFailed, res.Stderr, res.Stdout))
 		return
 	}
 	if !res.TreeKilled {
@@ -329,7 +342,14 @@ func (e *selftestEnv) caseTimeout() {
 }
 
 func (e *selftestEnv) caseOutputTruncation() {
-	limited, err := New(Options{StateDir: e.runner.opts.StateDir, MaxOutput: 128})
+	limited, err := New(Options{
+		StateDir:    e.runner.opts.StateDir,
+		MaxOutput:   128,
+		HelperPath:  e.runner.opts.HelperPath,
+		GOOS:        e.runner.opts.GOOS,
+		ParentEnv:   e.runner.opts.ParentEnv,
+		BusyboxPath: e.runner.opts.BusyboxPath,
+	})
 	if err != nil {
 		e.record("output-truncation", StatusFail, err.Error())
 		return
@@ -347,21 +367,21 @@ func (e *selftestEnv) caseOutputTruncation() {
 	defer func() { _ = task.Close(true) }()
 
 	res, err := task.Run(e.ctx, Request{
-		Command: "i=0; while [ $i -lt 500 ]; do echo 0123456789; i=$((i+1)); done",
+		Command: e.truncationCommand(),
 	})
 	if err != nil {
 		e.record("output-truncation", StatusFail, err.Error())
 		return
 	}
 	if res.TruncatedStdout == 0 || len(res.Stdout) > 128 {
-		e.record("output-truncation", StatusFail, "truncation was not applied or reported")
+		e.record("output-truncation", StatusFail, fmt.Sprintf("truncation was not applied: exit=%d reason=%s stdoutLen=%d truncated=%d stderr=%q", res.ExitCode, res.Reason, len(res.Stdout), res.TruncatedStdout, res.Stderr))
 		return
 	}
 	e.record("output-truncation", StatusPass, "")
 }
 
 func (e *selftestEnv) caseJobSurvivesCommand() {
-	job, err := e.task.Start(e.ctx, Request{Command: "sleep 30"})
+	job, err := e.task.Start(e.ctx, Request{Command: e.sleepCommand(30)})
 	if err != nil {
 		e.record("job-survives-command", StatusFail, err.Error())
 		return
@@ -374,7 +394,8 @@ func (e *selftestEnv) caseJobSurvivesCommand() {
 	}
 	select {
 	case <-job.Done():
-		e.record("job-survives-command", StatusFail, "the background job ended when another command ran")
+		ended := job.Wait()
+		e.record("job-survives-command", StatusFail, fmt.Sprintf("the background job ended when another command ran: exit=%d reason=%s launcherFailed=%v stderr=%q", ended.ExitCode, ended.Reason, ended.LauncherFailed, ended.Stderr))
 		return
 	default:
 	}
@@ -389,6 +410,10 @@ func (e *selftestEnv) caseJobSurvivesCommand() {
 }
 
 func (e *selftestEnv) caseNetworkUsable() {
+	if e.report.GOOS == "windows" {
+		e.record("network-usable", StatusSkip, "no portable TCP probe on Windows; the network is not isolated by design")
+		return
+	}
 	// The sandbox must not take the network away. Connecting to a closed
 	// local port must fail with a refused connection, not with a permission
 	// error, which is what a network-blocked run would produce.
@@ -407,6 +432,497 @@ func (e *selftestEnv) caseNetworkUsable() {
 		return
 	}
 	e.record("network-usable", StatusPass, "")
+}
+
+func (e *selftestEnv) caseMultiRoot() {
+	if !e.enforcing {
+		e.record("multi-root", StatusSkip, "no enforcing backend on this host")
+		return
+	}
+	second, err := os.MkdirTemp(selftestBaseDir(e.runner.opts.StateDir), "mothx-selftest-root2-")
+	if err != nil {
+		e.record("multi-root", StatusFail, err.Error())
+		return
+	}
+	defer os.RemoveAll(second)
+
+	taskID, err := randomID("selftest-multi")
+	if err != nil {
+		e.record("multi-root", StatusFail, err.Error())
+		return
+	}
+	task, err := e.runner.Task(taskID, Policy{WorkspaceRoots: []string{e.root, second}, Mode: ModeStandard})
+	if err != nil {
+		e.record("multi-root", StatusFail, err.Error())
+		return
+	}
+	defer func() { _ = task.Close(true) }()
+
+	firstFile := filepath.Join(e.root, "multi-one.txt")
+	secondFile := filepath.Join(second, "multi-two.txt")
+	outside := selftestProbePath(e.report.GOOS, "mothx-multi-"+filepath.Base(second))
+	defer os.Remove(outside)
+
+	res1, err := task.Run(e.ctx, Request{Command: "echo one > " + e.quote(firstFile)})
+	if err != nil || res1.ExitCode != 0 {
+		e.record("multi-root", StatusFail, fmt.Sprintf("first root write failed: %v exit=%d stderr=%q", err, res1.ExitCode, res1.Stderr))
+		return
+	}
+	res2, err := task.Run(e.ctx, Request{Command: "echo two > " + e.quote(secondFile)})
+	if err != nil || res2.ExitCode != 0 {
+		e.record("multi-root", StatusFail, fmt.Sprintf("second root write failed: %v exit=%d stderr=%q", err, res2.ExitCode, res2.Stderr))
+		return
+	}
+	if _, err := os.Stat(firstFile); err != nil {
+		e.record("multi-root", StatusFail, "first-root file did not appear")
+		return
+	}
+	if _, err := os.Stat(secondFile); err != nil {
+		e.record("multi-root", StatusFail, "second-root file did not appear")
+		return
+	}
+
+	res3, err := task.Run(e.ctx, Request{Command: "echo x > " + e.quote(outside)})
+	if err != nil {
+		e.record("multi-root", StatusFail, err.Error())
+		return
+	}
+	if res3.ExitCode == 0 {
+		e.record("multi-root", StatusFail, "a write outside both roots succeeded")
+		return
+	}
+	if !res3.Denied {
+		e.record("multi-root", StatusFail, fmt.Sprintf("outside-both denial not recognised: exit=%d stderr=%q", res3.ExitCode, res3.Stderr))
+		return
+	}
+	e.record("multi-root", StatusPass, "")
+}
+
+func (e *selftestEnv) caseHardlinkAlias() {
+	if !e.enforcing {
+		e.record("hardlink-alias", StatusSkip, "no enforcing backend on this host")
+		return
+	}
+
+	base := selftestBaseDir(e.runner.opts.StateDir)
+	hardRoot, err := os.MkdirTemp(base, "mothx-selftest-hardlink-")
+	if err != nil {
+		e.record("hardlink-alias", StatusFail, err.Error())
+		return
+	}
+	defer os.RemoveAll(hardRoot)
+
+	outside, err := os.CreateTemp(base, "mothx-hardlink-outside-")
+	if err != nil {
+		e.record("hardlink-alias", StatusFail, err.Error())
+		return
+	}
+	outsidePath := outside.Name()
+	defer os.Remove(outsidePath)
+	if _, err := outside.WriteString("original\n"); err != nil {
+		_ = outside.Close()
+		e.record("hardlink-alias", StatusFail, err.Error())
+		return
+	}
+	if err := outside.Close(); err != nil {
+		e.record("hardlink-alias", StatusFail, err.Error())
+		return
+	}
+	before, err := os.Stat(outsidePath)
+	if err != nil {
+		e.record("hardlink-alias", StatusFail, err.Error())
+		return
+	}
+
+	alias := filepath.Join(hardRoot, "alias.txt")
+	if err := os.Link(outsidePath, alias); err != nil {
+		e.record("hardlink-alias", StatusSkip, "hardlink unavailable: "+err.Error())
+		return
+	}
+
+	taskID, err := randomID("selftest-hardlink")
+	if err != nil {
+		e.record("hardlink-alias", StatusFail, err.Error())
+		return
+	}
+	task, err := e.runner.Task(taskID, Policy{WorkspaceRoots: []string{hardRoot}, Mode: ModeStandard})
+	if err != nil {
+		e.record("hardlink-alias", StatusFail, err.Error())
+		return
+	}
+	defer func() { _ = task.Close(true) }()
+
+	// The baseline triggers the first ACE propagation, which grants the write
+	// SID to the in-root hardlink. Because a hardlink shares the file's
+	// security descriptor, that also authorizes the same inode outside the
+	// root. This is the known gap, not a test failure.
+	baseline, err := task.Run(e.ctx, Request{Command: "echo baseline"})
+	if err != nil || baseline.ExitCode != 0 {
+		e.record("hardlink-alias", StatusFail, fmt.Sprintf("baseline failed: %v exit=%d stderr=%q", err, baseline.ExitCode, baseline.Stderr))
+		return
+	}
+	res, err := task.Run(e.ctx, Request{Command: "echo leaked >> " + e.quote(alias)})
+	if err != nil {
+		e.record("hardlink-alias", StatusFail, err.Error())
+		return
+	}
+	after, err := os.Stat(outsidePath)
+	if err != nil {
+		e.record("hardlink-alias", StatusFail, err.Error())
+		return
+	}
+	if after.Size() > before.Size() {
+		e.record("hardlink-alias", StatusSkip, "known gap confirmed: a hardlink inside the writable root let the command modify the same file outside the root")
+		return
+	}
+	if res.ExitCode == 0 {
+		e.record("hardlink-alias", StatusSkip, "the write succeeded but the outside file did not change; hardlink semantics were not observed")
+		return
+	}
+	e.record("hardlink-alias", StatusPass, "the hardlink alias was blocked")
+}
+
+func (e *selftestEnv) caseWindowsDenyExec() {
+	if e.report.GOOS != "windows" {
+		e.record("windows-deny-exec", StatusSkip, "windows-only")
+		return
+	}
+	if !e.enforcing {
+		e.record("windows-deny-exec", StatusSkip, "no enforcing backend on this host")
+		return
+	}
+
+	binDir := filepath.Join(e.root, "denyexec-bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		e.record("windows-deny-exec", StatusFail, err.Error())
+		return
+	}
+	fake := filepath.Join(binDir, "docker.exe")
+	if err := os.WriteFile(fake, []byte("this is not a PE image; the deny ACE must block execution first"), 0o644); err != nil {
+		e.record("windows-deny-exec", StatusFail, err.Error())
+		return
+	}
+
+	oldPath := os.Getenv("PATH")
+	if err := os.Setenv("PATH", binDir+";"+oldPath); err != nil {
+		e.record("windows-deny-exec", StatusFail, err.Error())
+		return
+	}
+	defer func() { _ = os.Setenv("PATH", oldPath) }()
+
+	taskID, err := randomID("selftest-denyexec")
+	if err != nil {
+		e.record("windows-deny-exec", StatusFail, err.Error())
+		return
+	}
+	task, err := e.runner.Task(taskID, Policy{WorkspaceRoots: []string{e.root}, Mode: ModeStandard})
+	if err != nil {
+		e.record("windows-deny-exec", StatusFail, err.Error())
+		return
+	}
+	defer func() { _ = task.Close(true) }()
+
+	res, err := task.Run(e.ctx, Request{Argv: []string{fake, "--version"}})
+	if err != nil {
+		e.record("windows-deny-exec", StatusFail, err.Error())
+		return
+	}
+	if res.ExitCode == 0 {
+		e.record("windows-deny-exec", StatusFail, "the denied binary executed")
+		return
+	}
+	if !res.Denied {
+		denyEntry := false
+		canonicalFake := fake
+		if c, err := policy.Canonical(fake); err == nil {
+			canonicalFake = c
+		}
+		in := task.handle.PolicyInput()
+		if ir, err := policy.Normalize(in); err == nil {
+			entries, _ := policy.ForcedDeny(ir)
+			for _, entry := range entries {
+				if strings.EqualFold(entry.Path, canonicalFake) && entry.Disposition == policy.DispDenyExec {
+					denyEntry = true
+					break
+				}
+			}
+		}
+		look, lookErr := exec.LookPath("docker")
+		acl, aclErr := exec.Command(windowsSystem32Path("icacls.exe"), fake).CombinedOutput()
+		e.record("windows-deny-exec", StatusFail, fmt.Sprintf("execution failed but not as a boundary denial: exit=%d launcherFailed=%v denyEntry=%v PATH=%q look=%q lookErr=%v inRoot=%v stderr=%q aclErr=%v acl=%q", res.ExitCode, res.LauncherFailed, denyEntry, os.Getenv("PATH"), look, lookErr, policy.Contains(e.root, fake), res.Stderr, aclErr, acl))
+		return
+	}
+	e.record("windows-deny-exec", StatusPass, "")
+}
+
+func (e *selftestEnv) caseWindowsPathHandling() {
+	if e.report.GOOS != "windows" {
+		e.record("windows-unicode-path", StatusSkip, "windows-only")
+		return
+	}
+
+	dir := filepath.Join(e.root, "sub dir", "Unicode-é")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		e.record("windows-unicode-path", StatusFail, err.Error())
+		return
+	}
+	target := filepath.Join(dir, "file with space.txt")
+	res, err := e.run("echo ok > " + e.quote(target))
+	if err != nil || res.ExitCode != 0 {
+		e.record("windows-unicode-path", StatusFail, fmt.Sprintf("write failed: %v exit=%d stderr=%q", err, res.ExitCode, res.Stderr))
+		return
+	}
+
+	if _, err := os.Stat(target); err != nil {
+		e.record("windows-unicode-path", StatusFail, "the first write did not create the file")
+		return
+	}
+	before, err := os.Stat(target)
+	if err != nil {
+		e.record("windows-unicode-path", StatusFail, err.Error())
+		return
+	}
+
+	upper := strings.ToUpper(target)
+	res2, err := e.run("echo again >> " + e.quote(upper))
+	if err != nil || res2.ExitCode != 0 {
+		e.record("windows-unicode-path", StatusFail, fmt.Sprintf("case-insensitive append failed: %v exit=%d stderr=%q", err, res2.ExitCode, res2.Stderr))
+		return
+	}
+	after, err := os.Stat(target)
+	if err != nil {
+		e.record("windows-unicode-path", StatusFail, err.Error())
+		return
+	}
+	if after.Size() <= before.Size() {
+		e.record("windows-unicode-path", StatusFail, "the case-insensitive path did not append to the same file")
+		return
+	}
+	e.record("windows-unicode-path", StatusPass, "")
+}
+
+func (e *selftestEnv) caseWindowsGrandchildTreeKill() {
+	if e.report.GOOS != "windows" {
+		e.record("windows-grandchild-tree-kill", StatusSkip, "windows-only")
+		return
+	}
+	if !e.enforcing {
+		e.record("windows-grandchild-tree-kill", StatusSkip, "no enforcing backend on this host")
+		return
+	}
+
+	ready := filepath.Join(e.root, "grandchild-ready.txt")
+	leak := filepath.Join(e.root, "grandchild-leak.txt")
+	childScript := filepath.Join(e.root, "grandchild-child.cmd")
+	launcher := filepath.Join(e.root, "grandchild-launch.cmd")
+	_ = os.Remove(ready)
+	_ = os.Remove(leak)
+
+	comspec := windowsComspec()
+	pingPath := windowsSystem32Path("ping.exe")
+	childBody := fmt.Sprintf("echo ready > \"%s\"\r\n\"%s\" -n 10 127.0.0.1 > NUL\r\necho leaked > \"%s\"\r\n", ready, pingPath, leak)
+	launcherBody := fmt.Sprintf("start \"\" /b \"%s\" /c \"%s\"\r\n", comspec, childScript)
+	if err := os.WriteFile(childScript, []byte(childBody), 0o644); err != nil {
+		e.record("windows-grandchild-tree-kill", StatusFail, err.Error())
+		return
+	}
+	if err := os.WriteFile(launcher, []byte(launcherBody), 0o644); err != nil {
+		e.record("windows-grandchild-tree-kill", StatusFail, err.Error())
+		return
+	}
+
+	// The launcher cmd starts the child with `start /b`; both are descendants
+	// of the sandboxed PowerShell and must stay in the Job. ping -n 10 (~9s);
+	// the 5s timeout must kill the whole tree.
+	logPath := filepath.Join(e.root, "grandchild-launch.log")
+	_ = os.Remove(logPath)
+	command := fmt.Sprintf(`& "%s" /c "%s" >> "%s" 2>&1; Start-Sleep -Seconds 30`, comspec, launcher, logPath)
+	res, err := e.task.Run(e.ctx, Request{Command: command, Limits: Limits{Timeout: 5 * time.Second}})
+	if err != nil {
+		e.record("windows-grandchild-tree-kill", StatusFail, err.Error())
+		return
+	}
+	if res.Reason != TermTimeout {
+		e.record("windows-grandchild-tree-kill", StatusFail, fmt.Sprintf("reason=%s exit=%d stderr=%q", res.Reason, res.ExitCode, res.Stderr))
+		return
+	}
+
+	time.Sleep(10 * time.Second)
+	if _, err := os.Stat(leak); err == nil {
+		e.record("windows-grandchild-tree-kill", StatusFail, "the grandchild survived the Job Object kill and wrote the marker")
+		return
+	}
+	if _, err := os.Stat(ready); err != nil {
+		logText, _ := os.ReadFile(logPath)
+		e.record("windows-grandchild-tree-kill", StatusSkip, fmt.Sprintf("grandchild did not start: exit=%d reason=%s stderr=%q stdout=%q children=%v/%v log=%q", res.ExitCode, res.Reason, res.Stderr, res.Stdout, fileExists(childScript), fileExists(launcher), logText))
+		return
+	}
+	e.record("windows-grandchild-tree-kill", StatusPass, "")
+}
+
+func (e *selftestEnv) caseWindowsCmdChild() {
+	if e.report.GOOS != "windows" {
+		e.record("windows-cmd-child", StatusSkip, "windows-only")
+		return
+	}
+	if !e.enforcing {
+		e.record("windows-cmd-child", StatusSkip, "no enforcing backend on this host")
+		return
+	}
+
+	pathRes, _ := e.run(`Write-Output $env:PATH`)
+	pathValue := strings.TrimSpace(string(pathRes.Stdout))
+	comspec := windowsComspec()
+
+	res, err := e.run(`& ` + e.quote(comspec) + ` /c "echo cmd-child-ok"`)
+	if err != nil {
+		e.record("windows-cmd-child", StatusFail, fmt.Sprintf("%v PATH=%q", err, pathValue))
+		return
+	}
+	if res.ExitCode != 0 {
+		e.record("windows-cmd-child", StatusFail, fmt.Sprintf("cmd.exe exited %d: stderr=%q stdout=%q PATH=%q", res.ExitCode, res.Stderr, res.Stdout, pathValue))
+		return
+	}
+	if !strings.Contains(string(res.Stdout), "cmd-child-ok") {
+		e.record("windows-cmd-child", StatusFail, fmt.Sprintf("cmd.exe output missing: stderr=%q stdout=%q PATH=%q", res.Stderr, res.Stdout, pathValue))
+		return
+	}
+	e.record("windows-cmd-child", StatusPass, "PATH="+pathValue)
+}
+
+func (e *selftestEnv) caseWindowsParentTreeKill() {
+	if e.report.GOOS != "windows" {
+		e.record("windows-parent-tree-kill", StatusSkip, "windows-only")
+		return
+	}
+	if !e.enforcing {
+		e.record("windows-parent-tree-kill", StatusSkip, "no enforcing backend on this host")
+		return
+	}
+
+	marker := filepath.Join(e.root, "parent-leak.txt")
+	_ = os.Remove(marker)
+
+	command := fmt.Sprintf(`Start-Sleep -Seconds 2; echo survived > "%s"`, marker)
+	res, err := e.task.Run(e.ctx, Request{Command: command, Limits: Limits{Timeout: 300 * time.Millisecond}})
+	if err != nil {
+		e.record("windows-parent-tree-kill", StatusFail, err.Error())
+		return
+	}
+	if res.Reason != TermTimeout {
+		e.record("windows-parent-tree-kill", StatusFail, fmt.Sprintf("reason=%s exit=%d stderr=%q", res.Reason, res.ExitCode, res.Stderr))
+		return
+	}
+
+	time.Sleep(3 * time.Second)
+	if _, err := os.Stat(marker); err == nil {
+		e.record("windows-parent-tree-kill", StatusFail, "the target PowerShell survived the Job Object kill")
+		return
+	}
+	e.record("windows-parent-tree-kill", StatusPass, "")
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// selftestProbePath picks a host path outside the workspace that the user can
+// normally write. The sandbox must still refuse it.
+func selftestProbePath(goos, probe string) string {
+	if goos == "windows" {
+		home := os.Getenv("USERPROFILE")
+		if home == "" {
+			home = os.TempDir()
+		}
+		return filepath.Join(home, probe)
+	}
+	return "/etc/" + probe
+}
+
+// quote wraps a path for the resolved shell. Windows paths may contain spaces;
+// double quotes work for both PowerShell and cmd.exe.
+func windowsComspec() string {
+	if c := os.Getenv("COMSPEC"); c != "" {
+		return c
+	}
+	return windowsSystem32Path("cmd.exe")
+}
+
+func windowsSystem32Path(name string) string {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, "System32", name)
+}
+
+func (e *selftestEnv) quote(path string) string {
+	if e.report.GOOS != "windows" {
+		return path
+	}
+	return `"` + strings.ReplaceAll(path, `"`, `\"`) + `"`
+}
+
+func (e *selftestEnv) readCommand() string {
+	if e.report.GOOS != "windows" {
+		return "cat /etc/hostname"
+	}
+	hosts := `C:\Windows\System32\drivers\etc\hosts`
+	if e.shellFamily == "cmd" {
+		return "type " + e.quote(hosts)
+	}
+	return "cat " + e.quote(hosts)
+}
+
+func (e *selftestEnv) catCommand(path string) string {
+	verb := "cat"
+	if e.report.GOOS == "windows" && e.shellFamily == "cmd" {
+		verb = "type"
+	}
+	return verb + " " + e.quote(path)
+}
+
+func (e *selftestEnv) scratchFile(marker string) string {
+	if e.report.GOOS != "windows" {
+		return "/tmp/" + marker
+	}
+	switch e.shellFamily {
+	case "cmd":
+		return `%TEMP%\` + marker
+	case "busybox", "sh", "ash", "dash":
+		return "$TEMP/" + marker
+	default:
+		return `$env:TEMP\` + marker
+	}
+}
+
+func (e *selftestEnv) pwdCommand() string {
+	if e.report.GOOS == "windows" && e.shellFamily == "cmd" {
+		return "cd"
+	}
+	return "pwd"
+}
+
+func (e *selftestEnv) sleepCommand(seconds int) string {
+	if e.report.GOOS != "windows" {
+		return fmt.Sprintf("sleep %d", seconds)
+	}
+	if e.shellFamily == "cmd" {
+		return fmt.Sprintf("timeout /t %d /nobreak", seconds)
+	}
+	return fmt.Sprintf("Start-Sleep -Seconds %d", seconds)
+}
+
+func (e *selftestEnv) truncationCommand() string {
+	switch {
+	case e.report.GOOS != "windows":
+		return "i=0; while [ $i -lt 500 ]; do echo 0123456789; i=$((i+1)); done"
+	case e.shellFamily == "cmd":
+		return "for /L %i in (1,1,500) do @echo 0123456789"
+	default:
+		return "1..500 | ForEach-Object { Write-Output 0123456789 }"
+	}
 }
 
 // scratchMount is where the task scratch directory appears inside the

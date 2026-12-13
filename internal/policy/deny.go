@@ -242,7 +242,13 @@ func channelEntries(ir *IR) []DenyEntry {
 	var entries []DenyEntry
 
 	add := func(path string, disp Disposition, reason string) {
-		if path == "" || !containedIn(path, writable) {
+		if path == "" {
+			return
+		}
+		if canonical, err := Canonical(path); err == nil {
+			path = canonical
+		}
+		if !containedIn(path, writable) {
 			return
 		}
 		if _, err := os.Lstat(path); err != nil {

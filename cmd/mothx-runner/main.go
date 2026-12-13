@@ -339,17 +339,14 @@ func cmdShim(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "mothx-runner/shim: %v\n", err)
 		return exitRunnerError
 	}
-	if err := shim.Apply(spec); err != nil {
+	code, err := shim.Run(spec, target, shim.CleanEnv(os.Environ()))
+	if err != nil {
 		fmt.Fprintf(stderr, "mothx-runner/shim: %v\n", err)
 		return exitRunnerError
 	}
-
-	if err := execTarget(target, shim.CleanEnv(os.Environ())); err != nil {
-		fmt.Fprintf(stderr, "mothx-runner/shim: exec %s: %v\n", target[0], err)
-		return exitRunnerError
-	}
-	// execTarget does not return on success.
-	return exitRunnerError
+	// On Unix Run never returns on success; on Windows it returns the target's
+	// exit code after waiting for the Job Object to drain.
+	return code
 }
 
 func buildLimits(in *cliLimits) (runner.Limits, error) {
