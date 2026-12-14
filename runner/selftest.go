@@ -229,6 +229,10 @@ func (e *selftestEnv) caseGovernanceReadOnly() {
 		e.record("governance-readonly", StatusSkip, "no enforcing backend on this host")
 		return
 	}
+	if caps, ok := e.backendCaps(); !ok || !caps.DenyEntries {
+		e.record("governance-readonly", StatusSkip, "the selected backend cannot enforce deny entries")
+		return
+	}
 	gitDir := filepath.Join(e.root, ".git")
 	if err := os.MkdirAll(filepath.Join(gitDir, "hooks"), 0o755); err != nil {
 		e.record("governance-readonly", StatusFail, err.Error())
@@ -260,6 +264,10 @@ func (e *selftestEnv) caseGovernanceReadOnly() {
 func (e *selftestEnv) caseStrictMode() {
 	if !e.enforcing {
 		e.record("strict-mode-readonly", StatusSkip, "no enforcing backend on this host")
+		return
+	}
+	if caps, ok := e.backendCaps(); !ok || !caps.DenyEntries {
+		e.record("strict-mode-readonly", StatusSkip, "strict mode requires deny support and the selected backend lacks it")
 		return
 	}
 	taskID, err := randomID("selftest-strict")
