@@ -772,8 +772,6 @@ func (r *Runner) applyShim(p *prepared, limits Limits) error {
 	p.argv = wrapped
 	p.env = append(p.env, shim.SpecEnv+"="+encoded)
 	p.appliedLimits = applied
-	p.confined.RunnerFailureRules = append(p.confined.RunnerFailureRules,
-		model.FailureRule{Match: "mothx-runner/shim: "})
 	return nil
 }
 

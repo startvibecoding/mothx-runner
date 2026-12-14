@@ -36,6 +36,18 @@ type Spec struct {
 	// Windows has no exec, so the shim becomes a launcher here rather than
 	// merely applying limits and exec'ing.
 	Windows *WindowsSpec `json:"windows,omitempty"`
+	// Unveil applies OpenBSD unveil(2) rules. More specific paths may add
+	// permissions or remove them; UnveilBlock locks the table before exec.
+	Unveil []UnveilPath `json:"unveil,omitempty"`
+	// Pledge applies OpenBSD pledge(2) promises after the unveil table is
+	// locked.
+	Pledge string `json:"pledge,omitempty"`
+}
+
+// UnveilPath is one unveil(2) rule.
+type UnveilPath struct {
+	Path        string `json:"path"`
+	Permissions string `json:"permissions"`
 }
 
 // WindowsSpec is the data the Windows shim needs to build the token, the
@@ -84,7 +96,8 @@ type RLimit struct {
 // Empty reports whether the spec would do nothing. A landlock layer with no
 // write roots is deliberately not empty: it means "deny every write".
 func (s Spec) Empty() bool {
-	return len(s.RLimits) == 0 && !s.NoNewPrivs && s.Landlock == nil && s.Windows == nil
+	return len(s.RLimits) == 0 && !s.NoNewPrivs && s.Landlock == nil && s.Windows == nil &&
+		len(s.Unveil) == 0 && s.Pledge == ""
 }
 
 // knownResources are the resource names the spec language accepts. Whether a
@@ -123,6 +136,19 @@ func (s Spec) Validate() error {
 	}
 	if s.Landlock != nil && s.Windows != nil {
 		return errors.New("landlock and windows restrictions are mutually exclusive")
+	}
+	if len(s.Unveil) > 0 && s.Windows != nil {
+		return errors.New("unveil and windows restrictions are mutually exclusive")
+	}
+	for _, rule := range s.Unveil {
+		if rule.Path == "" || !filepath.IsAbs(rule.Path) {
+			return fmt.Errorf("unveil path %q must be an absolute path", rule.Path)
+		}
+		for _, r := range rule.Permissions {
+			if r != 'r' && r != 'w' && r != 'x' && r != 'c' {
+				return fmt.Errorf("unveil path %q: permissions may only contain r, w, x or c", rule.Path)
+			}
+		}
 	}
 	if s.Windows != nil {
 		if err := s.Windows.validate(); err != nil {

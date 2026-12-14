@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !openbsd
 
 package shim
 
@@ -13,6 +13,9 @@ import "errors"
 func Apply(spec Spec) error {
 	if err := spec.Validate(); err != nil {
 		return err
+	}
+	if len(spec.Unveil) > 0 || spec.Pledge != "" {
+		return errors.New("unveil and pledge are only available on openbsd")
 	}
 	if spec.Landlock != nil && len(spec.Landlock.WriteRoots) > 0 {
 		return errors.New("landlock is only available on linux")

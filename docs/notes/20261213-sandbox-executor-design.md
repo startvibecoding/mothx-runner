@@ -33,6 +33,7 @@
 - v2.26 修订（scope=session / process）：三种作用域已实现并实测（macOS selftest 17 passed / 0 failed / 6 skipped；Linux 16 / 0 / 7）。①策略新增 `scope`（`command` 默认 / `session` / `process`），进入任务策略身份，结果与审计记录都带 scope。②`session` 用任务 scratch 内的 FIFO 保持一个 POSIX shell 长驻：命令文件 source 进当前 shell，因此 cwd / export 跨命令延续；stdout/stderr 落在 scratch 文件后读回，不流式；超时或 `exit` 会杀掉 shell，下一条命令重建；deny 集在会话开始时固定（自报 `session-deny-stale` gap/degradation）；异步 job、提权与 process-wide 资源限制不支持（显式报错/降级）；Windows 与 CLI 不支持（CLI 一条命令一个进程，session 仅 SDK 可用）。③`process` 是 **launcher 作用域**：包裹经 runner 启动的长驻进程树，不包裹 runner 自身或边界外的文件工具/MCP；强制 deny 集照常生效。④session 关闭/任务 Close/SetMode/SetCwd/SetEnv 都会停止 shell；FIFO 与命令文件随会话清理
 - v2.27 修订（虚拟命令翻译）：P5 的虚拟命令翻译已实现并实测。①策略新增 opt-in `virtualCommands`（默认 false，进入任务策略身份）。②SDK 提供 `Task.VirtualRead` / `Task.VirtualWrite`；CLI 通过 `virtual: {"op":"read|write","path":...,"data|dataBase64":...}` 且要求 `--task-id`，两者共用 SDK 逻辑，没有第二套执行路径。③翻译是固定的 POSIX 原语 `/bin/sh -c '/bin/cat "$1" > "$2"'`，路径作为 argv 位置参数传入，不做 shell 插值；读结果与写输入都通过任务 scratch 文件传递。④虚拟读仍遵守 mask/credentialMask（读默认全开是契约）；虚拟写遵守写作用域、deny 集、profile、deny-default 与凭据掩码。⑤仅 POSIX / `scope=command`；Windows、session、RunOnce 显式拒绝；单次虚拟读上限 64MiB。⑥selftest 增加 `virtual-commands`（macOS 18 passed / 0 failed / 6 skipped，Linux 17 / 0 / 7）
 - v2.28 修订（SDK 可用性）：`Options.Auditor` 从内部类型改为公开的 `runner.Auditor`，并提供 `runner.AuditRecord`（公开别名）与 `runner.AuditorFunc`，SDK 调用方不再需要（也无法）导入 internal 包；新增可运行的 `examples/sdk`（覆盖 command/session/process、虚拟读写、凭据掩码、deny-default、审计与提权示例）
+- v2.29 修订（OpenBSD 实测与实现）：OpenBSD 7.9 arm64 在 QEMU/HVF 中完成安装并实测，`openbsd-unveil` 后端已实现：①基于 `unveil(2)` 的路径表：`/` 给 `rx`（读+执行），每个可写根给 `rwxc`，`read-only` 给 `rx`，`mask` 给空权限，`deny-exec` 给 `r`（可读不可执行）；实测**更具体的后序规则可以加权限也可以减权限**，修正了旧稿"unveil 不可撤销、deny 只能靠不 unveil"的假设。②`pledge(2)` 在 shim 中完成：shim 自身加 `error` promise（Go runtime 的线程可能触发未列出的 syscall，返回 ENOSYS 而不是杀进程），`execpromises` 把真实 promise（含 `inet`）交给目标。③后端经 shim 施加，helper 缺失即 fail-closed；自报 `enforcement: partial` + gap `hardlink-alias`。④OpenBSD guest selftest：17 passed / 0 failed / 7 skipped（skip 为 5 个 Windows 专项、deny-default 与 hardlink 已知缺口）；⑤修正 `applyShim` 原先追加的裸 `mothx-runner/shim: ` 通配规则：策略拒绝 `exec` 时 shim 也打印该前缀，会被误报为 `launcherFailed`；现在由各后端给出具体失败前缀，OpenBSD 的 deny-exec 正确报 `denied` 而不是启动失败。FreeBSD 仍为 none（jail/capsicum 未实现），NetBSD/DragonFly 仍为 none
 
 ## v2 变更摘要
 
@@ -606,11 +607,11 @@ runner
 
 ### 6.4 BSD
 
-**OpenBSD（最契合，优先落地）**
-- `unveil(2)` 表达路径白名单：`unveil(path, "r"/"rw")`，最后 `unveil(NULL, NULL)` 收口。
-- `pledge(2)` 表达能力集：`stdio rpath wpath cpath exec proc inet` —— **必须包含 `inet`**（当前阶段不做网络隔离，见 §5.4；漏掉它会直接掐掉命令的网络能力）。
-- 顺序：逐条 unveil → 收口 → pledge → exec。**unveil 不可撤销**，所以 deny 只能靠"不 unveil"表达；deny 与 allow 重叠的策略直接拒绝。
-- 必须在 shim 中完成（pledge/unveil 假定单线程进程，Go 宿主不满足）。
+**OpenBSD（已实现并通过 QEMU 实测）**
+- `unveil(2)` 表达路径表：基础 `/` 给 `rx`（读与执行），可写根给 `rwxc`；`read-only` 用 `rx`、`mask` 用空权限、`deny-exec` 用 `r`。**实测（7.9）更具体的后序规则既可以加权限也可以减权限**（例如 `rwxc` 根内的 `""` 子路径写入被拒），所以不需要拒绝 allow/deny 重叠。
+- `pledge(2)` 在 shim 中完成，顺序是逐条 unveil → `unveil(NULL, NULL)` → pledge → exec；promise 必须包含 `inet`（当前不做网络隔离，见 §5.4）。
+- Go shim 自身额外使用 `error` promise，让 runtime 线程未列出的 syscall 返回 ENOSYS 而不是杀进程；`execpromises` 把真实 promise 交给目标命令。
+- 后端通过 `mothx-runner shim` 施加，helper 缺失即 fail-closed；自报 `partial` + `hardlink-alias` gap。
 
 **FreeBSD**
 - **jail**：隔离最强（chroot 语义、进程、网络栈 vnet、`enforce_statfs`），但需要 root 或宿主预配置。适合"runner 以服务方式运行"。
@@ -933,7 +934,7 @@ mothx-runner/
 | P0 | 抽取 PolicyIR + 平台链/协商 + `ConfinedArgv` 接缝 + 执行器 + **最小任务级 scratch**；**公开 SDK（`runner/`）+ CLI 骨架（`exec` / `doctor` / `selftest`）**；迁移 Linux（bwrap 极简 profile）与 macOS（写作用域 profile），行为对齐现状 | 现有 mothx 测试全绿 + 适用子集的逃逸用例在这两个后端通过 + `selftest` 在 Linux/macOS 跑通 |
 | P1 | Shell 层（候选链/能力/回退）+ `doctor` + `enforcement`/降级结构化上报 + **强制 deny 集** + 提权编排 + **任务级延续性**（scratch/cache/cwd/env + deny 刷新） | shell 能力矩阵测试 + 各平台候选链测试 + 持久化/容器用例 + 提权编排用例 + 任务延续性用例 |
 | P2 | Windows：write-restricted token（确定性 SID）+ 低完整性 + DACL + Job Object（含 deny carveout 预 materialize、default DACL 管道修复）；PowerShell → busybox → cmd 链（§7.1、§7.3.1） | Windows 逃逸用例集 + 进程树/breakaway 用例 + Windows/PowerShell 专项用例 |
-| P3 | Linux landlock 回退（老 ABI 自报 partial）；OpenBSD unveil + pledge；FreeBSD jail / capsicum | 对应平台（真实虚拟机）逃逸用例集 + 降级路径测试 |
+| P3 | Linux landlock 回退（老 ABI 自报 partial）；OpenBSD unveil + pledge（**已实现**）；FreeBSD jail / capsicum（未实现） | 对应平台（真实虚拟机）逃逸用例集 + 降级路径测试 |
 | P4 | 可选加固（seccomp + 两阶段自举）、违规归因（macOS 已实现）、资源限制（cgroups/rlimit/Job）、PTY、审计日志 | 归因用例 + 限制生效用例 + 审计脱敏用例 |
 | P5（可选） | 凭据掩码（opt-in，**已实现**）；`session`/`process` 作用域（**已实现**）；虚拟命令翻译（**已实现**）。网络隔离整体不在当前路线内，见 §5.4 | 各自独立验收，不阻塞主线 |
 

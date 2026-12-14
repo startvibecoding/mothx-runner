@@ -1,4 +1,4 @@
-//go:build !linux && !darwin && !windows
+//go:build !linux && !darwin && !windows && !openbsd
 
 // Package backend builds the default platform chain.
 //
