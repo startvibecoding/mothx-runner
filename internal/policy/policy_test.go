@@ -225,3 +225,122 @@ func TestSortMountsIsStableForEqualLength(t *testing.T) {
 		t.Fatalf("SortMounts = %v, want deterministic order", got)
 	}
 }
+
+func TestScopeDefaultsAndValidation(t *testing.T) {
+	root := t.TempDir()
+	ir, err := Normalize(Input{Mode: model.ModeStandard, WorkspaceRoots: []string{root}})
+	if err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if ir.Scope != model.ScopeCommand {
+		t.Fatalf("scope = %q, want command by default", ir.Scope)
+	}
+	for _, scope := range []model.Scope{model.ScopeSession, model.ScopeProcess} {
+		ir, err := Normalize(Input{Mode: model.ModeStandard, Scope: scope, WorkspaceRoots: []string{root}})
+		if err != nil {
+			t.Fatalf("Normalize %s: %v", scope, err)
+		}
+		if ir.Scope != scope {
+			t.Fatalf("scope = %q, want %q", ir.Scope, scope)
+		}
+	}
+	if _, err := Normalize(Input{Mode: model.ModeStandard, Scope: model.Scope("bogus"), WorkspaceRoots: []string{root}}); err == nil {
+		t.Fatal("an invalid scope must be rejected")
+	}
+}
+
+func TestProfileDefaultsAndValidation(t *testing.T) {
+	root := t.TempDir()
+
+	ir, err := Normalize(Input{Mode: model.ModeStandard, WorkspaceRoots: []string{root}})
+	if err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if ir.Profile != model.ProfileWriteScope {
+		t.Fatalf("profile = %q, want write-scope by default", ir.Profile)
+	}
+
+	ir, err = Normalize(Input{
+		Mode:           model.ModeStandard,
+		Profile:        model.ProfileDenyDefault,
+		WorkspaceRoots: []string{root},
+	})
+	if err != nil {
+		t.Fatalf("Normalize deny-default: %v", err)
+	}
+	if ir.Profile != model.ProfileDenyDefault {
+		t.Fatalf("profile = %q, want deny-default", ir.Profile)
+	}
+
+	if _, err := Normalize(Input{
+		Mode:           model.ModeStandard,
+		Profile:        model.Profile("bogus"),
+		WorkspaceRoots: []string{root},
+	}); err == nil {
+		t.Fatal("an invalid profile must be rejected")
+	}
+	if _, err := Normalize(Input{
+		Mode:           model.ModeNone,
+		Profile:        model.ProfileDenyDefault,
+		WorkspaceRoots: []string{root},
+	}); err == nil {
+		t.Fatal("deny-default with mode none must be rejected")
+	}
+}
+
+func TestCredentialMaskNormalization(t *testing.T) {
+	root := t.TempDir()
+	secret := filepath.Join(root, "secret.txt")
+	if err := os.WriteFile(secret, []byte("s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ir, err := Normalize(Input{
+		Mode:              model.ModeStandard,
+		WorkspaceRoots:    []string{root},
+		CredentialMask:    []string{secret},
+		CredentialMaskEnv: []string{"AWS_SECRET_ACCESS_KEY"},
+	})
+	if err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if len(ir.CredentialMask) != 1 || ir.CredentialMask[0] != mustCanonical(t, secret) {
+		t.Fatalf("credential mask = %v", ir.CredentialMask)
+	}
+	if len(ir.CredentialMaskEnv) != 1 || ir.CredentialMaskEnv[0] != "AWS_SECRET_ACCESS_KEY" {
+		t.Fatalf("credential env mask = %v", ir.CredentialMaskEnv)
+	}
+
+	if _, err := Normalize(Input{
+		Mode:           model.ModeStandard,
+		WorkspaceRoots: []string{root},
+		CredentialMask: []string{""},
+	}); err == nil {
+		t.Fatal("an empty credential path must be rejected")
+	}
+	if _, err := Normalize(Input{
+		Mode:              model.ModeStandard,
+		WorkspaceRoots:    []string{root},
+		CredentialMaskEnv: []string{"NOT-VALID"},
+	}); err == nil {
+		t.Fatal("an invalid environment variable name must be rejected")
+	}
+}
+
+func TestVirtualCommandsAreOptIn(t *testing.T) {
+	root := t.TempDir()
+	ir, err := Normalize(Input{Mode: model.ModeStandard, WorkspaceRoots: []string{root}})
+	if err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if ir.VirtualCommands {
+		t.Fatal("virtual commands must be off by default")
+	}
+	ir, err = Normalize(Input{Mode: model.ModeStandard, WorkspaceRoots: []string{root}, VirtualCommands: true})
+	if err != nil {
+		t.Fatalf("Normalize opt-in: %v", err)
+	}
+	if !ir.VirtualCommands {
+		t.Fatal("virtual commands opt-in was lost")
+	}
+}

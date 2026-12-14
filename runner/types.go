@@ -10,6 +10,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/startvibecoding/mothx-runner/internal/audit"
 	"github.com/startvibecoding/mothx-runner/internal/model"
 )
 
@@ -34,6 +35,26 @@ const (
 	ModeStrict   = model.ModeStrict
 	ModeStandard = model.ModeStandard
 	ModeNone     = model.ModeNone
+)
+
+// Scope selects what the sandbox wraps.
+type Scope = model.Scope
+
+// Sandbox scopes.
+const (
+	ScopeCommand = model.ScopeCommand
+	ScopeSession = model.ScopeSession
+	ScopeProcess = model.ScopeProcess
+)
+
+// Profile selects the sandbox profile. The zero value means the default
+// write-scope profile.
+type Profile = model.Profile
+
+// Sandbox profiles.
+const (
+	ProfileWriteScope  = model.ProfileWriteScope
+	ProfileDenyDefault = model.ProfileDenyDefault
 )
 
 // Fail modes.
@@ -64,6 +85,21 @@ const (
 // isolation is deliberately not implemented, and every result says so.
 const NetworkNotIsolated = model.NetworkNotIsolated
 
+// AuditRecord is one command's audit record. It is the public alias of the
+// internal record so SDK callers never import internal packages.
+type AuditRecord = audit.Record
+
+// Auditor receives one record per command (including launch failures).
+type Auditor interface {
+	Record(rec AuditRecord)
+}
+
+// AuditorFunc adapts a function to Auditor.
+type AuditorFunc func(rec AuditRecord)
+
+// Record implements Auditor.
+func (f AuditorFunc) Record(rec AuditRecord) { f(rec) }
+
 // Policy is the blast radius a command is allowed to have.
 type Policy struct {
 	// WorkspaceRoots are the task's working directories (1..N). The mode
@@ -81,6 +117,12 @@ type Policy struct {
 	// FailMode decides what happens when the policy cannot be enforced.
 	// Empty derives the default from Mode.
 	FailMode FailMode `json:"failMode,omitempty"`
+	// Profile selects the sandbox profile. Empty means write-scope;
+	// deny-default is the opt-in high-security macOS profile.
+	Profile Profile `json:"profile,omitempty"`
+	// Scope selects what the sandbox wraps: command (default), session or
+	// process.
+	Scope Scope `json:"scope,omitempty"`
 	// ProtectGit makes the whole .git directory read-only instead of only
 	// its governance files.
 	ProtectGit bool `json:"protectGit,omitempty"`
@@ -92,6 +134,13 @@ type Policy struct {
 	EnvMode string `json:"envMode,omitempty"`
 	// EnvAllow lists the variables kept in "allowlist" mode.
 	EnvAllow []string `json:"envAllow,omitempty"`
+	// CredentialMask opts specific paths into full masking (no read, no write).
+	// Empty is the default: credential files stay readable and read-only.
+	CredentialMask []string `json:"credentialMask,omitempty"`
+	// CredentialMaskEnv drops the named variables from the child environment.
+	CredentialMaskEnv []string `json:"credentialMaskEnv,omitempty"`
+	// VirtualCommands enables the opt-in virtual read/write API.
+	VirtualCommands bool `json:"virtualCommands,omitempty"`
 }
 
 // Limits bound one command.
@@ -113,6 +162,29 @@ type Limits struct {
 	CPUTime time.Duration `json:"cpuTime,omitempty"`
 	// MaxMemory caps the address space in bytes (RLIMIT_AS).
 	MaxMemory int64 `json:"maxMemory,omitempty"`
+}
+
+// nonZero lists the process-wide resource limits the caller asked for.
+// Timeout and MaxOutput are applied by the executor and are not part of this
+// set.
+func (l Limits) nonZero() []string {
+	var set []string
+	if l.MaxProcs > 0 {
+		set = append(set, "maxProcs")
+	}
+	if l.MaxOpenFiles > 0 {
+		set = append(set, "maxOpenFiles")
+	}
+	if l.MaxFileSize > 0 {
+		set = append(set, "maxFileSize")
+	}
+	if l.CPUTime > 0 {
+		set = append(set, "cpuTime")
+	}
+	if l.MaxMemory > 0 {
+		set = append(set, "maxMemory")
+	}
+	return set
 }
 
 // Request is one command to run.
@@ -156,6 +228,8 @@ type Result struct {
 
 	Backend         string       `json:"backend"`
 	Mode            Mode         `json:"mode"`
+	Scope           Scope        `json:"scope,omitempty"`
+	Profile         Profile      `json:"profile,omitempty"`
 	Enforcement     Enforcement  `json:"enforcement"`
 	EnforcementGaps []string     `json:"enforcementGaps,omitempty"`
 	Shell           string       `json:"shell,omitempty"`

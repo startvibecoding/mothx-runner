@@ -12,3 +12,4 @@ coverage.txt
 
 # editor / OS noise
 .DS_Store
+/sdk

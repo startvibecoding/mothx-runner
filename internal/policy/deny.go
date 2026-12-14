@@ -101,12 +101,13 @@ func ForcedDeny(ir *IR) ([]DenyEntry, []model.Degradation) {
 	}
 
 	entries = append(entries, channelEntries(ir)...)
+	entries = append(entries, credentialEntries(ir)...)
 
 	sort.SliceStable(entries, func(i, j int) bool {
 		if entries[i].Path != entries[j].Path {
 			return entries[i].Path < entries[j].Path
 		}
-		return entries[i].Disposition < entries[j].Disposition
+		return dispositionRank(entries[i].Disposition) < dispositionRank(entries[j].Disposition)
 	})
 	return dedupeEntries(entries), degradations
 }
@@ -235,6 +236,44 @@ func gitEntries(gitPath string, isDir, protectGit bool) []DenyEntry {
 		})
 	}
 	return entries
+}
+
+// credentialEntries applies the opt-in credential mask. It masks existing
+// paths only; commands are re-resolved every time, so a credential file that
+// appears later is masked from the next command on. The mask applies even
+// outside the writable set (home credentials usually are).
+func credentialEntries(ir *IR) []DenyEntry {
+	var entries []DenyEntry
+	for _, path := range ir.CredentialMask {
+		if _, err := os.Lstat(path); err != nil {
+			continue
+		}
+		entries = append(entries, DenyEntry{
+			Path:        path,
+			Logical:     path,
+			Disposition: DispMask,
+			Category:    CategoryCredential,
+			Reason:      "credential mask (opt-in)",
+		})
+	}
+	return entries
+}
+
+// dispositionRank orders same-path entries so that the most restrictive rule
+// is applied last; mount-based backends let a later override win.
+func dispositionRank(d Disposition) int {
+	switch d {
+	case DispReadOnly:
+		return 0
+	case DispDenyExec:
+		return 1
+	case DispDeny:
+		return 2
+	case DispMask:
+		return 3
+	default:
+		return 4
+	}
 }
 
 func channelEntries(ir *IR) []DenyEntry {

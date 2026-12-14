@@ -154,11 +154,15 @@ func TestPolicyInputRoundTrip(t *testing.T) {
 	root := t.TempDir()
 	task := newTask(t, stateDir, "task-1", policy.Input{
 		Mode:           model.ModeStandard,
+		Profile:        model.ProfileDenyDefault,
 		WorkspaceRoots: []string{root},
 		ExtraWritable:  []string{root},
 	})
 
 	in := task.PolicyInput()
+	if in.Profile != model.ProfileDenyDefault {
+		t.Fatalf("profile = %q, want deny-default", in.Profile)
+	}
 	if len(in.WorkspaceRoots) != 1 || in.WorkspaceRoots[0] != mustCanonical(t, root) {
 		t.Fatalf("workspace roots = %v", in.WorkspaceRoots)
 	}

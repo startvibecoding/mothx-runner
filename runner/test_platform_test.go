@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"testing"
 )
 
 // outsideProbePath names a host path outside the workspace that the user can
@@ -19,6 +20,20 @@ func outsideProbePath(name string) string {
 	return "/etc/" + name
 }
 
+// workspaceRoot returns a workspace outside the per-user temporary directory.
+// On macOS that directory is in the writable set for mktemp/xcrun/git, so
+// t.TempDir() would make "strict mode" and "outside the root" tests meaningless.
+func workspaceRoot(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		if dir, err := os.MkdirTemp("/var/tmp", "mothx-workspace-"); err == nil {
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return dir
+		}
+	}
+	return t.TempDir()
+}
+
 func quoteProbePath(path string) string {
 	if runtime.GOOS == "windows" {
 		return `"` + path + `"`
@@ -30,5 +45,5 @@ func readProbeCommand() string {
 	if runtime.GOOS == "windows" {
 		return `cat "C:\Windows\System32\drivers\etc\hosts"`
 	}
-	return "cat /etc/hostname"
+	return "cat /etc/hosts"
 }

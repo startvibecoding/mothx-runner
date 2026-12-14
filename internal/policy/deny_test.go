@@ -266,3 +266,29 @@ func TestForcedDenyStillCoversGovernanceDirectlyInRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestForcedDenyMasksExistingCredentialsOnly(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "credentials")
+	writeFile(t, secret)
+	missing := filepath.Join(outside, "not-there")
+
+	ir := mustNormalize(t, Input{
+		Mode:           model.ModeStandard,
+		WorkspaceRoots: []string{root},
+		CredentialMask: []string{secret, missing},
+	})
+	entries, _ := ForcedDeny(ir)
+
+	entry, ok := findEntry(entries, mustCanonical(t, secret))
+	if !ok {
+		t.Fatalf("credential mask missing: %+v", entries)
+	}
+	if entry.Disposition != DispMask || entry.Category != CategoryCredential {
+		t.Fatalf("credential entry = %+v, want mask/credential", entry)
+	}
+	if _, ok := findEntry(entries, mustCanonical(t, missing)); ok {
+		t.Fatal("a missing credential path must not produce a mask entry")
+	}
+}

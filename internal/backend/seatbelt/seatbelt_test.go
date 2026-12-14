@@ -112,8 +112,8 @@ func TestCapsAndName(t *testing.T) {
 		t.Fatalf("name = %q", b.Name())
 	}
 	caps := b.Caps()
-	if !caps.WriteScope || !caps.DenyEntries || !caps.DenyExec {
-		t.Fatalf("caps = %+v, want write scope, deny entries and deny-exec", caps)
+	if !caps.WriteScope || !caps.DenyEntries || !caps.DenyExec || !caps.DenyDefault {
+		t.Fatalf("caps = %+v, want write scope, deny entries, deny-exec and deny-default", caps)
 	}
 	if caps.ProcTree {
 		t.Fatal("seatbelt has no pid namespace and must not claim process-tree containment")
@@ -142,5 +142,73 @@ func TestProfilesEscapeNothingBecausePathsAreParameters(t *testing.T) {
 	}
 	if len(params) != 1 || !strings.Contains(params[0], weird) {
 		t.Fatalf("params = %v, want the raw path as a parameter", params)
+	}
+}
+
+func TestBuildProfileDeniesContainerMachServicesAndTerminalInjection(t *testing.T) {
+	root := t.TempDir()
+	ir := mustIR(t, policy.Input{Mode: model.ModeStandard, WorkspaceRoots: []string{root}})
+
+	profile, _, err := buildProfile(ir, nil, "")
+	if err != nil {
+		t.Fatalf("buildProfile: %v", err)
+	}
+	for _, rule := range []string{
+		`(deny mach-lookup (global-name-prefix "com.docker."))`,
+		`(deny file-ioctl (ioctl-command 2147578994))`,
+	} {
+		if !strings.Contains(profile, rule) {
+			t.Fatalf("profile is missing %q:\n%s", rule, profile)
+		}
+	}
+}
+
+func TestBuildProfileDenyDefault(t *testing.T) {
+	root := t.TempDir()
+	ir := mustIR(t, policy.Input{
+		Mode:           model.ModeStandard,
+		Profile:        model.ProfileDenyDefault,
+		WorkspaceRoots: []string{root},
+	})
+
+	profile, _, err := buildProfile(ir, nil, "")
+	if err != nil {
+		t.Fatalf("buildProfile: %v", err)
+	}
+	if !strings.Contains(profile, "(deny default)") {
+		t.Fatalf("deny-default profile is missing its base rule:\n%s", profile)
+	}
+	if strings.Contains(profile, "(allow default)") {
+		t.Fatalf("deny-default profile must not allow by default:\n%s", profile)
+	}
+	for _, rule := range []string{
+		"(allow file-read*)",
+		"(allow process-exec)",
+		"(allow process-fork)",
+		"(allow signal (target same-sandbox))",
+		"(allow process-info*)",
+		"(allow sysctl-read)",
+		"(allow mach-lookup)",
+		"(allow network*)",
+		"(allow file-ioctl)",
+		"(allow ipc-posix*)",
+		"(allow system-socket)",
+	} {
+		if !strings.Contains(profile, rule) {
+			t.Fatalf("deny-default profile is missing %q:\n%s", rule, profile)
+		}
+	}
+
+	// Denies must come after the broad allowances so that they win.
+	machAllow := strings.Index(profile, "(allow mach-lookup)")
+	dockerDeny := strings.Index(profile, `(deny mach-lookup (global-name-prefix "com.docker."))`)
+	ioctlDeny := strings.Index(profile, "(deny file-ioctl (ioctl-command 2147578994))")
+	writeDeny := strings.Index(profile, "(deny file-write*)")
+	rootAllow := strings.Index(profile, "(allow file-write* (subpath")
+	if !(machAllow < dockerDeny && dockerDeny < writeDeny && writeDeny < rootAllow) {
+		t.Fatalf("deny-default rules are out of order:\n%s", profile)
+	}
+	if ioctlDeny < 0 {
+		t.Fatalf("TIOCSTI deny is missing:\n%s", profile)
 	}
 }

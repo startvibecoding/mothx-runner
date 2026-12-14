@@ -191,3 +191,27 @@ func contains(list []string, want string) bool {
 // HostGOOS reports the current operating system, exported so callers can
 // build an environment without importing runtime themselves.
 func HostGOOS() string { return runtime.GOOS }
+
+// DropKeys removes the named variables from an assembled environment.
+//
+// It is the environment half of the opt-in credential mask: the caller names
+// variables that must not reach the child even when EnvMode is inherit. Keys
+// are matched case-sensitively, like the environment itself.
+func DropKeys(entries []string, keys []string) []string {
+	if len(keys) == 0 {
+		return entries
+	}
+	drop := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		drop[key] = struct{}{}
+	}
+	out := entries[:0]
+	for _, entry := range entries {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, masked := drop[key]; masked {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}

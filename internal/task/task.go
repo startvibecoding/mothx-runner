@@ -29,19 +29,24 @@ var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // State is the persisted task context.
 type State struct {
-	ID         string            `json:"id"`
-	Mode       model.Mode        `json:"mode"`
-	FailMode   model.FailMode    `json:"failMode"`
-	Roots      []string          `json:"workspaceRoots"`
-	Extra      []string          `json:"extraWritable,omitempty"`
-	Deny       []string          `json:"deny,omitempty"`
-	Cwd        string            `json:"cwd"`
-	Env        map[string]string `json:"env,omitempty"`
-	EnvMode    string            `json:"envMode,omitempty"`
-	EnvAllow   []string          `json:"envAllow,omitempty"`
-	Scratch    string            `json:"scratch"`
-	CacheDirs  []string          `json:"cacheDirs,omitempty"`
-	ProtectGit bool              `json:"protectGit,omitempty"`
+	ID                string            `json:"id"`
+	Mode              model.Mode        `json:"mode"`
+	FailMode          model.FailMode    `json:"failMode"`
+	Scope             model.Scope       `json:"scope,omitempty"`
+	Profile           model.Profile     `json:"profile,omitempty"`
+	Roots             []string          `json:"workspaceRoots"`
+	Extra             []string          `json:"extraWritable,omitempty"`
+	Deny              []string          `json:"deny,omitempty"`
+	Cwd               string            `json:"cwd"`
+	Env               map[string]string `json:"env,omitempty"`
+	EnvMode           string            `json:"envMode,omitempty"`
+	EnvAllow          []string          `json:"envAllow,omitempty"`
+	CredentialMask    []string          `json:"credentialMask,omitempty"`
+	CredentialMaskEnv []string          `json:"credentialMaskEnv,omitempty"`
+	VirtualCommands   bool              `json:"virtualCommands,omitempty"`
+	Scratch           string            `json:"scratch"`
+	CacheDirs         []string          `json:"cacheDirs,omitempty"`
+	ProtectGit        bool              `json:"protectGit,omitempty"`
 	// DeniedCommands are commands whose escalation the user rejected. They
 	// stay denied: re-running one without a fresh grant is refused.
 	DeniedCommands []string  `json:"deniedCommands,omitempty"`
@@ -185,21 +190,26 @@ func (t *Task) Init(in policy.Input) (*policy.IR, error) {
 
 	now := time.Now().UTC()
 	t.state = State{
-		ID:         t.state.ID,
-		Mode:       ir.Mode,
-		FailMode:   ir.FailMode,
-		Roots:      ir.WorkspaceRoots,
-		Extra:      ir.ExtraWritable,
-		Deny:       denyPaths(ir),
-		Cwd:        ir.TaskCwd,
-		Env:        ir.Env,
-		EnvMode:    ir.EnvMode,
-		EnvAllow:   ir.EnvAllow,
-		Scratch:    ir.ScratchDir,
-		CacheDirs:  ir.CacheDirs,
-		ProtectGit: ir.ProtectGit,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:                t.state.ID,
+		Mode:              ir.Mode,
+		FailMode:          ir.FailMode,
+		Scope:             ir.Scope,
+		Profile:           ir.Profile,
+		Roots:             ir.WorkspaceRoots,
+		Extra:             ir.ExtraWritable,
+		Deny:              denyPaths(ir),
+		Cwd:               ir.TaskCwd,
+		Env:               ir.Env,
+		EnvMode:           ir.EnvMode,
+		EnvAllow:          ir.EnvAllow,
+		CredentialMask:    ir.CredentialMask,
+		CredentialMaskEnv: ir.CredentialMaskEnv,
+		VirtualCommands:   ir.VirtualCommands,
+		Scratch:           ir.ScratchDir,
+		CacheDirs:         ir.CacheDirs,
+		ProtectGit:        ir.ProtectGit,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	if err := t.saveLocked(); err != nil {
 		return nil, err
@@ -215,18 +225,23 @@ func (t *Task) PolicyInput() policy.Input {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return policy.Input{
-		WorkspaceRoots: append([]string{}, t.state.Roots...),
-		ExtraWritable:  append([]string{}, t.state.Extra...),
-		Deny:           append([]string{}, t.state.Deny...),
-		Mode:           t.state.Mode,
-		FailMode:       t.state.FailMode,
-		TaskCwd:        t.state.Cwd,
-		Env:            copyEnv(t.state.Env),
-		EnvMode:        t.state.EnvMode,
-		EnvAllow:       append([]string{}, t.state.EnvAllow...),
-		ScratchDir:     t.state.Scratch,
-		CacheDirs:      append([]string{}, t.state.CacheDirs...),
-		ProtectGit:     t.state.ProtectGit,
+		WorkspaceRoots:    append([]string{}, t.state.Roots...),
+		ExtraWritable:     append([]string{}, t.state.Extra...),
+		Deny:              append([]string{}, t.state.Deny...),
+		Mode:              t.state.Mode,
+		FailMode:          t.state.FailMode,
+		Scope:             t.state.Scope,
+		Profile:           t.state.Profile,
+		TaskCwd:           t.state.Cwd,
+		Env:               copyEnv(t.state.Env),
+		EnvMode:           t.state.EnvMode,
+		EnvAllow:          append([]string{}, t.state.EnvAllow...),
+		CredentialMask:    append([]string{}, t.state.CredentialMask...),
+		CredentialMaskEnv: append([]string{}, t.state.CredentialMaskEnv...),
+		VirtualCommands:   t.state.VirtualCommands,
+		ScratchDir:        t.state.Scratch,
+		CacheDirs:         append([]string{}, t.state.CacheDirs...),
+		ProtectGit:        t.state.ProtectGit,
 	}
 }
 
@@ -241,6 +256,13 @@ func (t *Task) Scratch() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.state.Scratch
+}
+
+// Scope returns the sandbox scope the task was created with.
+func (t *Task) Scope() model.Scope {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.state.Scope
 }
 
 // Mode returns the current sandbox mode.

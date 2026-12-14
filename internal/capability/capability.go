@@ -35,19 +35,27 @@ type Need struct {
 	WriteScope  bool
 	DenyEntries bool
 	DenyExec    bool
+	// DenyDefault is required when the caller explicitly asks for the
+	// high-security profile: silently falling back to write-scope would be a
+	// downgrade, so a backend that cannot enforce it is not selected.
+	DenyDefault bool
 }
 
 // Empty reports whether nothing needs to be enforced.
 func (n Need) Empty() bool {
-	return !n.WriteScope && !n.DenyEntries && !n.DenyExec
+	return !n.WriteScope && !n.DenyEntries && !n.DenyExec && !n.DenyDefault
 }
 
 // MissingRequired returns the required dimensions the candidate cannot enforce.
 func (n Need) MissingRequired(caps model.Caps) []string {
+	var missing []string
 	if n.WriteScope && !caps.WriteScope {
-		return []string{"write-scope"}
+		missing = append(missing, "write-scope")
 	}
-	return nil
+	if n.DenyDefault && !caps.DenyDefault {
+		missing = append(missing, "deny-default")
+	}
+	return missing
 }
 
 // MissingPreferred returns the preferred dimensions the candidate cannot

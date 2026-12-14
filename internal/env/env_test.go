@@ -155,3 +155,23 @@ func TestBuildWindowsNecessarySet(t *testing.T) {
 		t.Fatal("clean mode must drop unrelated variables on windows too")
 	}
 }
+
+func TestDropKeysRemovesMaskedCredentials(t *testing.T) {
+	entries := []string{"HOME=/h", "PATH=/bin", "MOTHX_SECRET=x", "AWS_SECRET_ACCESS_KEY=y"}
+	got := toMap(DropKeys(entries, []string{"MOTHX_SECRET", "AWS_SECRET_ACCESS_KEY"}))
+	if _, ok := got["MOTHX_SECRET"]; ok {
+		t.Fatal("masked variable survived")
+	}
+	if _, ok := got["AWS_SECRET_ACCESS_KEY"]; ok {
+		t.Fatal("masked AWS variable survived")
+	}
+	if got["PATH"] != "/bin" || got["HOME"] != "/h" {
+		t.Fatalf("unrelated variables were dropped: %v", got)
+	}
+
+	// Keys are case-sensitive and a missing key is not an error.
+	got = toMap(DropKeys(entries, []string{"mothx_secret"}))
+	if got["MOTHX_SECRET"] != "x" {
+		t.Fatal("case-sensitive matching was not honoured")
+	}
+}

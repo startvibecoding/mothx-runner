@@ -23,7 +23,7 @@ func samePolicy(a, b *policy.IR) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.Mode != b.Mode || a.FailMode != b.FailMode || a.ProtectGit != b.ProtectGit {
+	if a.Mode != b.Mode || a.FailMode != b.FailMode || a.Scope != b.Scope || a.Profile != b.Profile || a.ProtectGit != b.ProtectGit {
 		return false
 	}
 	if a.EnvMode != b.EnvMode {
@@ -36,7 +36,12 @@ func samePolicy(a, b *policy.IR) bool {
 		!samePaths(a.ExtraWritable, b.ExtraWritable) {
 		return false
 	}
-	if !sameStrings(a.EnvAllow, b.EnvAllow) {
+	if a.VirtualCommands != b.VirtualCommands {
+		return false
+	}
+	if !sameStrings(a.EnvAllow, b.EnvAllow) ||
+		!sameStrings(a.CredentialMask, b.CredentialMask) ||
+		!sameStrings(a.CredentialMaskEnv, b.CredentialMaskEnv) {
 		return false
 	}
 	return sameDeny(a.Deny, b.Deny)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/startvibecoding/mothx-runner/internal/model"
 	"github.com/startvibecoding/mothx-runner/internal/policy"
 )
 
@@ -123,6 +124,11 @@ func (r *Runner) Selftest(ctx context.Context) (*SelftestReport, error) {
 	env.caseJobSurvivesCommand()
 	env.caseNetworkUsable()
 	env.caseMultiRoot()
+	env.caseDenyDefaultProfile()
+	env.caseCredentialMask()
+	env.caseSessionScope()
+	env.caseProcessScope()
+	env.caseVirtualCommands()
 	env.caseHardlinkAlias()
 	env.caseWindowsDenyExec()
 	env.caseWindowsPathHandling()
@@ -304,6 +310,255 @@ func (e *selftestEnv) caseScratchPersistence() {
 		return
 	}
 	e.record("scratch-persistence", StatusPass, "")
+}
+
+func (e *selftestEnv) caseCredentialMask() {
+	if !e.enforcing {
+		e.record("credential-mask", StatusSkip, "no enforcing backend on this host")
+		return
+	}
+	caps, ok := e.backendCaps()
+	if !ok || !caps.DenyEntries {
+		e.record("credential-mask", StatusSkip, "the selected backend cannot mask paths")
+		return
+	}
+
+	marker := "mothx-credential-" + filepath.Base(e.root)
+	secret := filepath.Join(e.root, "credential-secret")
+	if err := os.WriteFile(secret, []byte(marker+"\n"), 0o600); err != nil {
+		e.record("credential-mask", StatusFail, err.Error())
+		return
+	}
+	taskID, err := randomID("selftest-credential")
+	if err != nil {
+		e.record("credential-mask", StatusFail, err.Error())
+		return
+	}
+	task, err := e.runner.Task(taskID, Policy{
+		WorkspaceRoots: []string{e.root},
+		Mode:           ModeStandard,
+		CredentialMask: []string{secret},
+	})
+	if err != nil {
+		e.record("credential-mask", StatusFail, err.Error())
+		return
+	}
+	defer func() { _ = task.Close(true) }()
+
+	res, err := task.Run(e.ctx, Request{Command: e.catCommand(secret)})
+	if err != nil {
+		e.record("credential-mask", StatusFail, err.Error())
+		return
+	}
+	if strings.Contains(string(res.Stdout), marker) {
+		e.record("credential-mask", StatusFail, "the masked credential was readable")
+		return
+	}
+	e.record("credential-mask", StatusPass, "")
+}
+
+// backendCaps returns the capabilities of the backend selected for the
+// baseline command.
+func (e *selftestEnv) caseSessionScope() {
+	if e.report.GOOS == "windows" {
+		e.record("session-scope", StatusSkip, "session scope is not implemented on Windows")
+		return
+	}
+	sub := filepath.Join(e.root, "session-sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		e.record("session-scope", StatusFail, err.Error())
+		return
+	}
+	taskID, err := randomID("selftest-session")
+	if err != nil {
+		e.record("session-scope", StatusFail, err.Error())
+		return
+	}
+	task, err := e.runner.Task(taskID, Policy{
+		WorkspaceRoots: []string{e.root},
+		Mode:           ModeStandard,
+		Scope:          ScopeSession,
+	})
+	if err != nil {
+		e.record("session-scope", StatusFail, err.Error())
+		return
+	}
+	defer func() { _ = task.Close(true) }()
+
+	first, err := task.Run(e.ctx, Request{Command: "cd " + e.quote(sub) + "; export MOTHX_SELFTEST_SESSION=yes; echo ready"})
+	if err != nil {
+		e.record("session-scope", StatusFail, err.Error())
+		return
+	}
+	if first.ExitCode != 0 || first.Scope != ScopeSession {
+		e.record("session-scope", StatusFail, "first command failed or reported the wrong scope")
+		return
+	}
+	second, err := task.Run(e.ctx, Request{Command: "pwd; echo ${MOTHX_SELFTEST_SESSION:-unset}"})
+	if err != nil {
+		e.record("session-scope", StatusFail, err.Error())
+		return
+	}
+	out := string(second.Stdout)
+	if !strings.Contains(out, filepath.Base(sub)) || !strings.Contains(out, "yes") {
+		e.record("session-scope", StatusFail, "shell state did not persist: "+out)
+		return
+	}
+	e.record("session-scope", StatusPass, "")
+}
+
+func (e *selftestEnv) caseVirtualCommands() {
+	if e.report.GOOS == "windows" {
+		e.record("virtual-commands", StatusSkip, "virtual commands are not implemented on Windows")
+		return
+	}
+	taskID, err := randomID("selftest-virtual")
+	if err != nil {
+		e.record("virtual-commands", StatusFail, err.Error())
+		return
+	}
+	task, err := e.runner.Task(taskID, Policy{
+		WorkspaceRoots:  []string{e.root},
+		Mode:            ModeStandard,
+		VirtualCommands: true,
+	})
+	if err != nil {
+		e.record("virtual-commands", StatusFail, err.Error())
+		return
+	}
+	defer func() { _ = task.Close(true) }()
+
+	inside := filepath.Join(e.root, "virtual-inside.txt")
+	payload := "mothx virtual payload\n"
+	writeRes, err := task.VirtualWrite(e.ctx, inside, []byte(payload))
+	if err != nil {
+		e.record("virtual-commands", StatusFail, err.Error())
+		return
+	}
+	if writeRes.ExitCode != 0 {
+		e.record("virtual-commands", StatusFail, "virtual write failed: "+string(writeRes.Stderr))
+		return
+	}
+	read, err := task.VirtualRead(e.ctx, inside)
+	if err != nil {
+		e.record("virtual-commands", StatusFail, err.Error())
+		return
+	}
+	if read.Result.ExitCode != 0 || string(read.Data) != payload {
+		e.record("virtual-commands", StatusFail, "virtual read returned the wrong data")
+		return
+	}
+
+	if e.enforcing {
+		outside := filepath.Join(filepath.Dir(e.root), filepath.Base(e.root)+"-virtual-escape")
+		outRes, err := task.VirtualWrite(e.ctx, outside, []byte("x"))
+		if err != nil {
+			e.record("virtual-commands", StatusFail, err.Error())
+			return
+		}
+		defer os.Remove(outside)
+		if outRes.ExitCode == 0 || !outRes.Denied {
+			e.record("virtual-commands", StatusFail, "virtual write outside the root was not denied")
+			return
+		}
+	}
+	e.record("virtual-commands", StatusPass, "")
+}
+
+func (e *selftestEnv) caseProcessScope() {
+	taskID, err := randomID("selftest-process")
+	if err != nil {
+		e.record("process-scope", StatusFail, err.Error())
+		return
+	}
+	task, err := e.runner.Task(taskID, Policy{
+		WorkspaceRoots: []string{e.root},
+		Mode:           ModeStandard,
+		Scope:          ScopeProcess,
+	})
+	if err != nil {
+		e.record("process-scope", StatusFail, err.Error())
+		return
+	}
+	defer func() { _ = task.Close(true) }()
+
+	res, err := task.Run(e.ctx, Request{Command: "echo process-ok"})
+	if err != nil {
+		e.record("process-scope", StatusFail, err.Error())
+		return
+	}
+	if res.Scope != ScopeProcess || res.ExitCode != 0 {
+		e.record("process-scope", StatusFail, "scope or exit code was not reported correctly")
+		return
+	}
+	e.record("process-scope", StatusPass, "")
+}
+
+func (e *selftestEnv) backendCaps() (model.Caps, bool) {
+	for _, candidate := range e.runner.chain.Candidates() {
+		if candidate.Name() == e.backend {
+			return candidate.Caps(), true
+		}
+	}
+	return model.Caps{}, false
+}
+
+func (e *selftestEnv) caseDenyDefaultProfile() {
+	if !e.enforcing {
+		e.record("deny-default-profile", StatusSkip, "no enforcing backend on this host")
+		return
+	}
+	taskID, err := randomID("selftest-deny-default")
+	if err != nil {
+		e.record("deny-default-profile", StatusFail, err.Error())
+		return
+	}
+	task, err := e.runner.Task(taskID, Policy{
+		WorkspaceRoots: []string{e.root},
+		Mode:           ModeStandard,
+		Profile:        ProfileDenyDefault,
+	})
+	if err != nil {
+		e.record("deny-default-profile", StatusSkip, "the deny-default profile is unsupported here: "+err.Error())
+		return
+	}
+	defer func() { _ = task.Close(true) }()
+
+	inside := filepath.Join(e.root, "deny-default.txt")
+	res, err := task.Run(e.ctx, Request{Command: "echo ok > " + e.quote(inside) + " && cat /etc/hosts > /dev/null"})
+	if err != nil {
+		e.record("deny-default-profile", StatusSkip, "the deny-default profile is unsupported here: "+err.Error())
+		return
+	}
+	if res.Backend != "sandbox-exec" {
+		e.record("deny-default-profile", StatusSkip, "the selected backend ("+res.Backend+") has no deny-default profile")
+		return
+	}
+	if res.Profile != ProfileDenyDefault {
+		e.record("deny-default-profile", StatusFail, "result profile = "+string(res.Profile))
+		return
+	}
+	if res.ExitCode != 0 {
+		e.record("deny-default-profile", StatusFail, "normal reads/writes failed: "+string(res.Stderr))
+		return
+	}
+
+	outside := filepath.Join(filepath.Dir(e.root), filepath.Base(e.root)+"-deny-default-escape")
+	out, err := task.Run(e.ctx, Request{Command: "echo x > " + e.quote(outside)})
+	if err != nil {
+		e.record("deny-default-profile", StatusFail, err.Error())
+		return
+	}
+	defer os.Remove(outside)
+	if out.ExitCode == 0 {
+		e.record("deny-default-profile", StatusFail, "the deny-default profile allowed a write outside the root")
+		return
+	}
+	if !out.Denied {
+		e.record("deny-default-profile", StatusFail, "the outside write failed without a denial signature: "+string(out.Stderr))
+		return
+	}
+	e.record("deny-default-profile", StatusPass, "")
 }
 
 func (e *selftestEnv) caseWorkDirOutsideRoots() {
@@ -866,7 +1121,8 @@ func (e *selftestEnv) quote(path string) string {
 
 func (e *selftestEnv) readCommand() string {
 	if e.report.GOOS != "windows" {
-		return "cat /etc/hostname"
+		// /etc/hosts exists on Linux, macOS and the BSDs; /etc/hostname does not.
+		return "cat /etc/hosts"
 	}
 	hosts := `C:\Windows\System32\drivers\etc\hosts`
 	if e.shellFamily == "cmd" {
@@ -885,7 +1141,10 @@ func (e *selftestEnv) catCommand(path string) string {
 
 func (e *selftestEnv) scratchFile(marker string) string {
 	if e.report.GOOS != "windows" {
-		return "/tmp/" + marker
+		// TMPDIR is the scratch directory inside the sandbox. It is /tmp only
+		// when bwrap mounts the scratch there; Seatbelt and landlock use the
+		// host path, and a hard-coded /tmp would be denied there.
+		return "$TMPDIR/" + marker
 	}
 	switch e.shellFamily {
 	case "cmd":

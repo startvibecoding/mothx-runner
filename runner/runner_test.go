@@ -135,7 +135,7 @@ func TestGovernanceFilesStayReadOnly(t *testing.T) {
 
 func TestStrictModeKeepsRootsReadOnly(t *testing.T) {
 	r := newTestRunner(t)
-	root := t.TempDir()
+	root := workspaceRoot(t)
 
 	res, err := r.RunOnce(context.Background(), Policy{WorkspaceRoots: []string{root}, Mode: ModeStrict}, Request{
 		Command: "echo hi > " + filepath.Join(root, "out.txt"),
@@ -163,7 +163,7 @@ func TestTaskKeepsScratchCwdAndEnvAcrossCommands(t *testing.T) {
 	}
 	defer func() { _ = task.Close(true) }()
 
-	scratchFile := "/tmp/mothx-runner-continuity"
+	scratchFile := "$TMPDIR/mothx-runner-continuity"
 	envRef := "$MOTHX_TASK"
 	catCommand := "cat " + scratchFile
 	if runtime.GOOS == "windows" {
@@ -224,7 +224,7 @@ func TestTaskEnvOverlayPersists(t *testing.T) {
 
 func TestTaskModeSwitchAppliesToLaterCommands(t *testing.T) {
 	r := newTestRunner(t)
-	root := t.TempDir()
+	root := workspaceRoot(t)
 
 	task, err := r.Task("task-1", standardPolicy(root))
 	if err != nil {

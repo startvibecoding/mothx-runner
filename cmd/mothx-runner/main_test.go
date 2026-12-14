@@ -23,7 +23,7 @@ func TestReadRequestValidation(t *testing.T) {
 		{
 			name:    "missing command",
 			payload: `{"policy":{"workspaceRoots":["/tmp"],"mode":"standard"}}`,
-			wantErr: "command or an argv",
+			wantErr: "command, an argv or a virtual command",
 		},
 		{
 			name:    "malformed json",

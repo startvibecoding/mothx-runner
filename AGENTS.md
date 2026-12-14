@@ -8,7 +8,7 @@ Guidance for AI coding agents working in this repository. Read this before explo
 - **目的只有两件事**：① 让 agent 更顺地执行（shell 语义与用户习惯不变、失败可归因、被拒后有明确出路、提示预算极小）；② 控制 agent 的影响范围（把"能写哪里、能跑多久、进程树多大"变成可声明、可强制、可观测的策略）。
 - **定位**：文件系统写作用域 + 进程树收敛 + 诚实标注的边界，**不是通用安全边界**。
 - **形态**：SDK（Go 库 `runner/`，进程内接入）+ CLI（`cmd/mothx-runner`，JSON 接入）双外壳，共享同一套语义。
-- **状态**：**P0、P1 已实现并通过测试**，P2 的 Windows `windows-token` 后端（确定性 SID + write-restricted token + DACL + Job Object，经 shim 启动）已实现，P3 的 Linux landlock 回退、P4 的审计日志与资源限制也已实现（PolicyIR、平台链与协商、`ConfinedArgv` 接缝、执行器、任务级延续性、提权编排、审计、shim + rlimit、公开 SDK、CLI、doctor、selftest）；后端目前是 Linux bwrap/landlock、macOS Seatbelt、Windows `windows-token` 与 none。Windows 的令牌/ACL/default DACL/低完整性等平台事实仍需 Windows CI 复验（见设计文档 v2.20）。
+- **状态**：**P0、P1 已实现并通过测试**，P2 的 Windows `windows-token` 后端（确定性 SID + write-restricted token + DACL + Job Object，经 shim 启动）已实现，P3 的 Linux landlock 回退、P4 的审计日志、资源限制、macOS 违规归因，以及 opt-in 的 `deny-default` profile、凭据掩码、`session`/`process` 作用域与虚拟命令翻译也已实现（PolicyIR、平台链与协商、`ConfinedArgv` 接缝、执行器、任务级延续性、提权编排、审计、shim + rlimit、公开 SDK、CLI、doctor、selftest）；后端目前是 Linux bwrap/landlock、macOS Seatbelt、Windows `windows-token` 与 none。Windows 的令牌/ACL/default DACL/低完整性等平台事实仍需 Windows CI 复验（见设计文档 v2.20）。
 - **语言**：Go（与 mothx 主仓同栈）。最终选型确认见设计文档 §13 第 1 条（是否引入 cgo、helper 分发与签名）。
 - **与 mothx 的关系**：mothx（`github.com/oschina/mothx`）通过 SDK 进程内接入；其他语言 / 其他 agent 通过 CLI + JSON 接入。
 
@@ -75,7 +75,7 @@ mothx-runner/
   - P2：Windows（确定性 SID 受限令牌 + 低完整性 + DACL + Job Object；PowerShell → busybox → cmd 链）。**已实现初始版本**：`windows-token` 后端 + shim 启动器 + registry + selftest 的 Windows 命令分支；低完整性默认保持 medium（Low 会阻断既有工作区写入），作为 gap 自报。Windows selftest 已实测通过 multi-root、deny-exec、Unicode/空格/大小写路径、父进程与孙进程 Job 收敛，并确认 hardlink-alias 已知缺口；PATH 完全继承 runner 父环境（该服务实测 PATH 为空，selftest 用绝对 System32 路径）。Windows 上安装 Go 1.26.1 并将源码放到 `D:\usr\mothx-runner\src` 后，`go test ./...` / `go vet ./...` / `go build ./...` 全部通过；`mask` 经 shim spec 实测，受保护文件读取返回 `READ_DENIED`。
   - P3：Linux landlock 回退、OpenBSD unveil+pledge、FreeBSD jail/capsicum。
   - P4：可选加固（seccomp + 两阶段自举）、违规归因、资源限制、PTY、审计日志。
-  - P5（可选）：凭据掩码 opt-in、`session`/`process` 作用域、虚拟命令翻译。
+  - P5（可选）：凭据掩码 opt-in（已实现）、`session`/`process` 作用域（已实现）、虚拟命令翻译（已实现）。
 - **每阶段验收**：适用子集的逃逸用例集 + `mothx-runner selftest`；并确认"没有引入第三条执行路径"。
 - **构建与测试**：
   - `go build ./...`、`go vet ./...`、`gofmt -l .`（必须无输出）
@@ -106,12 +106,31 @@ mothx-runner/
 - **deny 扫描剪枝**：`node_modules`/`vendor`/`.venv`/`target`/`dist`/`build`/`.cache` 等不下降；剪枝目录内的嵌套仓库不被覆盖（已声明）。扫描上限 20000。
 - **任务策略不可静默替换**：`Task(id, policy)` 在策略结构（根/额外可写/deny/模式/protectGit/env 模式）不一致时返回 `ErrTaskPolicyMismatch`；换策略用 `DeleteTask`（CLI `--reset`）。工作目录与环境覆盖是可变的，不属于策略身份。
 - **`mode=none` 优先于 `failMode`**：显式不设防时不再要求后端强制任何维度，直接选 none 后端。
-- **`TMPDIR` 必须在沙箱内**：宿主 `TMPDIR` 可能指向沙箱里只读的路径。串行命令 `TMPDIR=/tmp`（任务 scratch），并发命令 `/tmp/cmd-<tag>`（宿主 `<scratch>/cmd-<tag>`）。
+- **`TMPDIR` 必须命名沙箱内可写路径**：宿主 `TMPDIR` 可能指向只读路径。只有 bwrap 把任务 scratch 挂到 `/tmp`，所以 bwrap 串行用 `/tmp`、并发用 `/tmp/cmd-<tag>`；Seatbelt / landlock / none / Windows 没有挂载命名空间，直接命名宿主 `<scratch>` 与 `<scratch>/cmd-<tag>`。在 macOS 上沿用 `/tmp` 会被 `deny file-write*` 拒绝（实测）。
 - **符号链接治理路径**：`.git`/`.mcp.json`/根级启动文件是符号链接时，只有目标仍在根内才保护；指向根外的不跟随。
 - **Windows 8.3 短名必须展开**：`policy.Canonical` 在 Windows 调用 `GetLongPathNameW`；PATH/环境给出的短名路径（`ADMINI~1`）与长路径可写根做 containment 会失配，导致 deny-exec 等扫描漏项。
 - **strict 模式必须显式 ro-bind 工作区根**：scratch 绑在 `/tmp`，会遮住宿主 `/tmp`；根若在 `/tmp` 下，strict（根不参与可写绑定）会看不见它，`--chdir` 失败。标准模式因根已 bind 不受影响。
 - **shell 吞信号**：`bash -c 'kill -TERM $$'` 是 `exited(143)`，不是 `signaled`；只有无 shell 中介或被外部信号杀死才是 `signaled`。不要把 143 当 runner bug。
 - **`Denied` 是启发式**：普通权限错误也匹配 errno 方言；不能单凭它断定"沙箱造成"。精确归因留给 P4 的日志/eBPF 通道。
+- **macOS 违规归因按进程树对账，不靠 tag**：内核日志是 `(Sandbox) Sandbox: zsh(pid) deny(N) operation target`；profile tag 不会回显（注释 / `-D` / `-f` 三种注入均实测失败）。`internal/attribution` 启动 `log stream`，用 root shell pid 沿 `ps` 的 ppid 链过滤事件；`Violation.Rule` 固定 `kernel-sandbox`。归因是旁路：启动失败/提前退出只报 `unavailable`/`failed`，不影响命令。
+- **归因要过滤 shell 启动噪声**：`file-write-data /dev/dtracehelper` 与 `file-write-data /dev/tty` 是 zsh/bash 启动时的探测写，每个命令都有；不过滤会让所有命令都带"违规"。
+- **`deny-default` 是 opt-in，且 fail-closed**：策略字段 `profile` 取 `write-scope`（默认）/ `deny-default`；只有 Seatbelt 的 `Caps.DenyDefault` 为真，其它后端收到请求必须报错，不能回退。profile 属于任务策略身份（`checkSamePolicy`）。
+- **deny-default 的放行是显式的**：`(deny default)` + `file-read*`、`process-exec`、`process-fork`、`signal (target same-sandbox)`、`process-info*`、`sysctl-read`、`mach-lookup`、`network*`、`file-ioctl`、`ipc-posix*`、`system-socket`，随后再 deny `com.docker.*` 与 TIOCSTI。读/网络/exec 仍是显式放行，不谎报隔离。
+- **setuid 在 deny-default 下必然失败**：内核报 `forbidden-exec-sugid`，SBPL 无放行操作，`/bin/ps` 等工具不可用；这是该 profile 的有意取舍。
+- **macOS 必须放行 confstr 临时目录**：`mktemp`/`xcrun`/git 用 `_CS_DARWIN_USER_TEMP_DIR` 而非 `$TMPDIR`；runner 把父进程 `TMPDIR` 规范后加入 `CacheDirs`（结果 `writableRoots` 可见），否则默认与 deny-default profile 下都会 EPERM。
+- **凭据掩码默认关**：`credentialMask[]` 路径复用 `mask`（读/写都拒绝），可作用于工作区根之外；只对当前存在的条目生成，命令每条重新解析。`credentialMaskEnv[]` 在 `env.Build` 之后删除变量，覆盖 inherit 与请求 overlay。两者进入任务策略身份；不做 sentinel 副本、MITM 代理。
+- **同路径 deny 要按强度排序**：`read-only` < `deny-exec` < `deny` < `mask`；mount 后端后者覆盖前者，否则 mask 会被 read-only 反转。
+- **归因回补只按已知路径**：短命子进程的拒绝事件可能在 `ps` 检查前退出；`Monitor.Recover` 用命令时间窗 + 已知 deny/mask 路径做 `log show` 回补，不按时间窗泛收，避免把上一条命令的事件算进来。
+- **`scope` 进入任务策略身份**：`command`（默认）/ `session` / `process`；结果与审计都带 scope。
+- **session 是 SDK-only 的持久 POSIX shell**：任务 scratch 内 FIFO 作 stdin，命令文件 source 进当前 shell（cwd/export 延续），输出写 scratch 文件后读回；超时/`exit` 杀 shell、下条命令重建；deny 集固定 → `session-deny-stale` gap/degradation；异步 job、提权、process-wide 限制不支持；Windows 与 CLI 拒绝（CLI 一条命令一个进程）。
+- **session 的 stdin 必须用 FIFO + `*os.File`**：`io.Pipe` 会让 os/exec 的 stdin copier 与 `cmd.Wait` 互相等待，shell `exit` 时直接死锁；FIFO fd 直传没有 copier。关闭会话时删 FIFO。
+- **process 是 launcher 作用域**：只包裹经 runner 启动的长驻进程树，不包裹 runner 自身或边界外的文件工具/MCP。
+- **macOS 的 per-user 临时目录在可写集里**：因此测试里的“根外目录”不能用 `t.TempDir()`（它也在这个临时目录下）；用 `/var/tmp` 之类的独立目录。
+- **虚拟命令翻译走同一条执行路径**：`Task.VirtualRead/Write` 把结构化操作翻译成固定 `/bin/sh -c '/bin/cat "$1" > "$2"'`，路径用 argv 位置参数、数据经 scratch 文件；不拼 shell 文本。`virtualCommands` 默认关、进入任务策略身份；仅 POSIX / `scope=command`，Windows/session/RunOnce 拒绝，单次读上限 64MiB。CLI 用 `virtual` 对象并要求 `--task-id`，输出 `data`/`dataBase64`。
+- **SDK 不得在公开签名里暴露 internal 类型**：`Options.Auditor` 用公开的 `runner.Auditor`，记录类型是 `runner.AuditRecord`（内部 `audit.Record` 的别名），并提供 `runner.AuditorFunc`；internal 适配只留在 `runner` 包内部。可运行示例在 `examples/sdk`。
+- **拒绝签名必须大小写无关**：zsh 把 errno 打印成小写 `operation not permitted`，bash 与 `cat` 打印 `Operation not permitted`。签名匹配忽略大小写，否则 macOS 默认 shell（zsh）下的 `Denied` 永远为 false（实测）。
+- **Seatbelt 启动器失败规则不能只写 `sandbox-exec: `**：policy 拒绝 `execvp` 时输出 `sandbox-exec: execvp() of '…' failed: Operation not permitted`，与启动器自身错误同前缀。只匹配 profile 解析/应用错误（`syntax error`、`illegal argument`、`unbound variable`、`invalid `、`sandbox_apply:`），否则 `deny-exec` 会被误报为 `launcherFailed`（实测）。
+- **hardlink 别名缺口在 macOS 也成立**（实测）：可写根内指向根外文件的硬链接，通过根内路径写入会修改根外同一个 inode；selftest 的 `hardlink-alias` 在 macOS 报 skip（已知缺口确认）。Seatbelt 因此自报 `enforcement: partial` + gap `hardlink-alias`，与 Windows 一致（见设计文档 v2.22）。
 - **`--unshare-user` 的 uid**：非 root 调用者映射为自身 uid（不是 0）；`--cap-drop ALL` 后 `CapEff` 为 0，宿主 pid 在沙箱内不可见。
 
 ## 明确不做的事

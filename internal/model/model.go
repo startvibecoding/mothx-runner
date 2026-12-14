@@ -34,6 +34,25 @@ func (m Mode) Valid() bool {
 	}
 }
 
+// Scope selects what the sandbox wraps.
+type Scope string
+
+const (
+	// ScopeCommand wraps one command's shell and its descendants.
+	ScopeCommand Scope = "command"
+	// ScopeSession keeps one shell alive inside the sandbox for the task and
+	// sends commands to it; shell state (cwd, exports) persists by design.
+	ScopeSession Scope = "session"
+	// ScopeProcess wraps a long-lived process tree that is started through
+	// the runner; it does not wrap the runner's own process.
+	ScopeProcess Scope = "process"
+)
+
+// Valid reports whether s is a known scope.
+func (s Scope) Valid() bool {
+	return s == ScopeCommand || s == ScopeSession || s == ScopeProcess
+}
+
 // FailMode decides what happens when no backend can enforce the policy.
 type FailMode string
 
@@ -54,6 +73,25 @@ func (f FailMode) Valid() bool {
 	default:
 		return false
 	}
+}
+
+// Profile selects the sandbox profile. The zero value means the default
+// write-scope profile; deny-default is the opt-in high-security Seatbelt
+// profile with a default-deny base and explicit allowances.
+type Profile string
+
+const (
+	// ProfileWriteScope allows everything except writes outside the writable
+	// roots. This is the default because it keeps commands usable.
+	ProfileWriteScope Profile = "write-scope"
+	// ProfileDenyDefault starts from "deny default" and re-allows a minimal
+	// set of operations. It is only enforceable by the macOS Seatbelt backend.
+	ProfileDenyDefault Profile = "deny-default"
+)
+
+// Valid reports whether p is a known profile.
+func (p Profile) Valid() bool {
+	return p == ProfileWriteScope || p == ProfileDenyDefault
 }
 
 // Enforcement reports how much of the policy a backend actually enforces.
@@ -161,6 +199,8 @@ type Caps struct {
 	ReadScope bool `json:"readScope"`
 	// Network isolates the network. Reserved: not implemented in the MVP.
 	Network bool `json:"network"`
+	// DenyDefault can enforce the opt-in deny-default profile.
+	DenyDefault bool `json:"denyDefault"`
 }
 
 // NetworkNotIsolated is the fixed value reported for the network dimension.

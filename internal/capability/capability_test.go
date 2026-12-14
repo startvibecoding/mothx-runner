@@ -172,3 +172,14 @@ func TestNeedMissing(t *testing.T) {
 		t.Fatal("Empty reported the wrong value")
 	}
 }
+
+func TestNeedDenyDefaultIsRequired(t *testing.T) {
+	need := Need{WriteScope: true, DenyDefault: true}
+	missing := need.Missing(model.Caps{WriteScope: true})
+	if len(missing) != 1 || missing[0] != "deny-default" {
+		t.Fatalf("Missing = %v, want [deny-default]", missing)
+	}
+	if empty := (Need{DenyDefault: true}); empty.Empty() {
+		t.Fatal("a deny-default need is not empty")
+	}
+}

@@ -94,6 +94,17 @@ exec reads a JSON request from a file or stdin:
 
 The command's exit code is reported in the result; the process exit code only
 says whether the runner itself worked.
+
+scope=session is SDK-only: the CLI runs one process per command and cannot
+keep a persistent shell alive between invocations.
+
+Virtual file commands need --task-id and "policy": {"virtualCommands": true}:
+
+  {"policy": {"workspaceRoots": ["/path"], "mode": "standard", "virtualCommands": true},
+   "virtual": {"op": "read", "path": "/path/file"}}
+
+  {"policy": {"workspaceRoots": ["/path"], "mode": "standard", "virtualCommands": true},
+   "virtual": {"op": "write", "path": "/path/file", "dataBase64": "..."}}
 `)
 }
 
@@ -111,6 +122,17 @@ type cliRequest struct {
 	// Escalation asks for a strictly wider mode for this one command. The
 	// caller is the approval layer here, so it states the decision itself.
 	Escalation *cliEscalation `json:"escalation,omitempty"`
+	// Virtual is the opt-in structured read/write. It needs --task-id and a
+	// policy with virtualCommands enabled.
+	Virtual *cliVirtual `json:"virtual,omitempty"`
+}
+
+// cliVirtual is a virtual file command.
+type cliVirtual struct {
+	Op         string `json:"op"` // read or write
+	Path       string `json:"path"`
+	Data       string `json:"data,omitempty"`
+	DataBase64 string `json:"dataBase64,omitempty"`
 }
 
 // cliLimits bounds one command. Durations are strings so that a request stays
@@ -150,6 +172,10 @@ func cmdExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "mothx-runner: %v\n", err)
 		return exitRunnerError
+	}
+	if req.Policy.Scope == runner.ScopeSession {
+		fmt.Fprintln(stderr, "mothx-runner: scope=session requires the SDK; the CLI starts one process per command and cannot keep a shell alive")
+		return exitUsage
 	}
 
 	limits, err := buildLimits(req.Limits)
@@ -198,6 +224,60 @@ func cmdExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if err := r.DeleteTask(*taskID); err != nil {
 			fmt.Fprintf(stderr, "mothx-runner: %v\n", err)
 			return exitRunnerError
+		}
+	}
+
+	if req.Virtual != nil {
+		if req.Command != "" || len(req.Argv) > 0 {
+			fmt.Fprintln(stderr, "mothx-runner: virtual commands cannot be combined with command/argv")
+			return exitUsage
+		}
+		if *taskID == "" {
+			fmt.Fprintln(stderr, "mothx-runner: virtual commands need --task-id")
+			return exitUsage
+		}
+		task, err := r.Task(*taskID, req.Policy)
+		if err != nil {
+			fmt.Fprintf(stderr, "mothx-runner: %v\n", err)
+			return exitRunnerError
+		}
+		switch req.Virtual.Op {
+		case "read":
+			vr, err := task.VirtualRead(ctx, req.Virtual.Path)
+			if err != nil {
+				fmt.Fprintf(stderr, "mothx-runner: %v\n", err)
+				return exitRunnerError
+			}
+			if err := writeVirtualResult(stdout, *format, vr); err != nil {
+				fmt.Fprintf(stderr, "mothx-runner: %v\n", err)
+				return exitRunnerError
+			}
+			if vr.Result.ExitCode != 0 {
+				return exitOK
+			}
+			return exitOK
+		case "write":
+			data := []byte(req.Virtual.Data)
+			if req.Virtual.DataBase64 != "" {
+				data, err = base64.StdEncoding.DecodeString(req.Virtual.DataBase64)
+				if err != nil {
+					fmt.Fprintf(stderr, "mothx-runner: invalid dataBase64: %v\n", err)
+					return exitUsage
+				}
+			}
+			res, err := task.VirtualWrite(ctx, req.Virtual.Path, data)
+			if err != nil {
+				fmt.Fprintf(stderr, "mothx-runner: %v\n", err)
+				return exitRunnerError
+			}
+			if err := writeResult(stdout, *format, res); err != nil {
+				fmt.Fprintf(stderr, "mothx-runner: %v\n", err)
+				return exitRunnerError
+			}
+			return exitOK
+		default:
+			fmt.Fprintf(stderr, "mothx-runner: unknown virtual op %q (want read or write)\n", req.Virtual.Op)
+			return exitUsage
 		}
 	}
 
@@ -401,8 +481,8 @@ func readRequest(path string, stdin io.Reader) (*cliRequest, error) {
 	if len(req.Policy.WorkspaceRoots) == 0 {
 		return nil, errors.New("request policy needs at least one workspace root")
 	}
-	if req.Command == "" && len(req.Argv) == 0 {
-		return nil, errors.New("request needs a command or an argv")
+	if req.Command == "" && len(req.Argv) == 0 && req.Virtual == nil {
+		return nil, errors.New("request needs a command, an argv or a virtual command")
 	}
 	return &req, nil
 }
@@ -426,6 +506,8 @@ type execOutput struct {
 	DurationMs      int64                `json:"durationMs"`
 	Backend         string               `json:"backend"`
 	Mode            runner.Mode          `json:"mode"`
+	Scope           runner.Scope         `json:"scope,omitempty"`
+	Profile         runner.Profile       `json:"profile,omitempty"`
 	Enforcement     runner.Enforcement   `json:"enforcement"`
 	EnforcementGaps []string             `json:"enforcementGaps,omitempty"`
 	Shell           string               `json:"shell,omitempty"`
@@ -439,6 +521,8 @@ type execOutput struct {
 	AppliedLimits   []string             `json:"appliedLimits,omitempty"`
 	Degradations    []runner.Degradation `json:"degradations,omitempty"`
 	Violations      []runner.Violation   `json:"violations,omitempty"`
+	Data            string               `json:"data,omitempty"`
+	DataBase64      string               `json:"dataBase64,omitempty"`
 	Network         string               `json:"network"`
 	TaskID          string               `json:"taskId,omitempty"`
 	LaunchError     string               `json:"launchError,omitempty"`
@@ -455,6 +539,8 @@ func newExecOutput(result *runner.Result) execOutput {
 		DurationMs:      result.Duration.Milliseconds(),
 		Backend:         result.Backend,
 		Mode:            result.Mode,
+		Scope:           result.Scope,
+		Profile:         result.Profile,
 		Enforcement:     result.Enforcement,
 		EnforcementGaps: result.EnforcementGaps,
 		Shell:           result.Shell,
@@ -484,6 +570,25 @@ func newExecOutput(result *runner.Result) execOutput {
 		out.StderrBase64 = base64.StdEncoding.EncodeToString(result.Stderr)
 	}
 	return out
+}
+
+func writeVirtualResult(w io.Writer, format string, vr *runner.VirtualResult) error {
+	out := newExecOutput(vr.Result)
+	if utf8.Valid(vr.Data) {
+		out.Data = string(vr.Data)
+	} else {
+		out.DataBase64 = base64.StdEncoding.EncodeToString(vr.Data)
+	}
+	if format == "text" {
+		writeResultText(w, vr.Result)
+		if out.Data != "" {
+			fmt.Fprintf(w, "\n--- data ---\n%s\n", out.Data)
+		} else {
+			fmt.Fprintf(w, "\n--- data (base64) ---\n%s\n", out.DataBase64)
+		}
+		return nil
+	}
+	return writeJSON(w, out)
 }
 
 func writeResult(w io.Writer, format string, result *runner.Result) error {
@@ -535,8 +640,8 @@ func writeDoctorText(w io.Writer, report *runner.DoctorReport) {
 			status = "unavailable: " + backend.ProbeError
 		}
 		fmt.Fprintf(w, "  %-14s %s\n", backend.Name, status)
-		fmt.Fprintf(w, "  %-14s caps: write-scope=%v deny=%v deny-exec=%v proc-tree=%v\n",
-			"", backend.Caps.WriteScope, backend.Caps.DenyEntries, backend.Caps.DenyExec, backend.Caps.ProcTree)
+		fmt.Fprintf(w, "  %-14s caps: write-scope=%v deny=%v deny-exec=%v deny-default=%v proc-tree=%v\n",
+			"", backend.Caps.WriteScope, backend.Caps.DenyEntries, backend.Caps.DenyExec, backend.Caps.DenyDefault, backend.Caps.ProcTree)
 	}
 
 	fmt.Fprintln(w, "\nshell candidates:")

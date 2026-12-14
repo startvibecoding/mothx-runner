@@ -11,11 +11,15 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 
 	"github.com/startvibecoding/mothx-runner/internal/model"
 )
+
+// envNamePattern validates credentialMaskEnv entries.
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // Disposition is how a deny entry is enforced.
 type Disposition string
@@ -36,6 +40,7 @@ const (
 	CategoryPersistence = "persistence"
 	CategoryChannel     = "channel"
 	CategoryCaller      = "caller"
+	CategoryCredential  = "credential"
 )
 
 // DenyEntry is one denied path together with how it is enforced.
@@ -74,6 +79,11 @@ type Input struct {
 
 	Mode     model.Mode
 	FailMode model.FailMode
+	// Scope selects what the sandbox wraps. Empty means command.
+	Scope model.Scope
+	// Profile selects the sandbox profile. Empty means the default
+	// write-scope profile.
+	Profile model.Profile
 
 	// TaskCwd is the task-level working directory. It must live inside a
 	// workspace root or an extra writable path.
@@ -103,6 +113,14 @@ type Input struct {
 	// AllowSymlinkRoots opts specific logical paths out of the
 	// "symlinked writable root" rejection.
 	AllowSymlinkRoots []string
+	// CredentialMask opts specific paths into full masking (no read, no write).
+	// Empty is the default: credential files stay readable and read-only.
+	CredentialMask []string
+	// CredentialMaskEnv drops the named variables from the child environment.
+	CredentialMaskEnv []string
+	// VirtualCommands enables the opt-in virtual file commands (read/write)
+	// that translate structured operations into sandbox primitives.
+	VirtualCommands bool
 	// ScanLimits bounds governance-file scanning. Zero means defaults.
 	ScanLimits ScanLimits
 }
@@ -111,6 +129,8 @@ type Input struct {
 type IR struct {
 	Mode     model.Mode
 	FailMode model.FailMode
+	Scope    model.Scope
+	Profile  model.Profile
 
 	WorkspaceRoots []string
 	ExtraWritable  []string
@@ -126,6 +146,15 @@ type IR struct {
 
 	ProtectGit bool
 	ScanLimits ScanLimits
+
+	// CredentialMask holds canonical paths to make completely inaccessible
+	// (read and write) when the caller opts into credential masking.
+	CredentialMask []string
+	// CredentialMaskEnv holds environment variable names to drop from the
+	// child environment when the caller opts into credential masking.
+	CredentialMaskEnv []string
+	// VirtualCommands enables the opt-in virtual file command API.
+	VirtualCommands bool
 }
 
 // WritableRoots returns the policy-derived writable roots: workspace roots in
@@ -171,6 +200,23 @@ func Normalize(in Input) (*IR, error) {
 	if !fail.Valid() {
 		return nil, fmt.Errorf("invalid fail mode %q", in.FailMode)
 	}
+	scope := in.Scope
+	if scope == "" {
+		scope = model.ScopeCommand
+	}
+	if !scope.Valid() {
+		return nil, fmt.Errorf("invalid sandbox scope %q", in.Scope)
+	}
+	profile := in.Profile
+	if profile == "" {
+		profile = model.ProfileWriteScope
+	}
+	if !profile.Valid() {
+		return nil, fmt.Errorf("invalid sandbox profile %q", in.Profile)
+	}
+	if profile == model.ProfileDenyDefault && in.Mode == model.ModeNone {
+		return nil, errors.New("the deny-default profile requires a sandboxing mode")
+	}
 	if len(in.WorkspaceRoots) == 0 {
 		return nil, errors.New("at least one workspace root is required")
 	}
@@ -193,6 +239,8 @@ func Normalize(in Input) (*IR, error) {
 	ir := &IR{
 		Mode:           in.Mode,
 		FailMode:       fail,
+		Scope:          scope,
+		Profile:        profile,
 		WorkspaceRoots: roots,
 		ExtraWritable:  extra,
 		ProtectGit:     in.ProtectGit,
@@ -206,6 +254,26 @@ func Normalize(in Input) (*IR, error) {
 	if ir.ScanLimits.MaxEntries <= 0 {
 		ir.ScanLimits.MaxEntries = DefaultScanLimits.MaxEntries
 	}
+
+	for _, raw := range in.CredentialMask {
+		if raw == "" {
+			return nil, errors.New("credentialMask contains an empty path")
+		}
+		_, canonical, err := expandBoth(raw, base)
+		if err != nil {
+			return nil, fmt.Errorf("normalize credentialMask %q: %w", raw, err)
+		}
+		ir.CredentialMask = append(ir.CredentialMask, canonical)
+	}
+	ir.CredentialMask = dedupe(ir.CredentialMask)
+	for _, name := range in.CredentialMaskEnv {
+		if !envNamePattern.MatchString(name) {
+			return nil, fmt.Errorf("invalid credentialMaskEnv entry %q", name)
+		}
+		ir.CredentialMaskEnv = append(ir.CredentialMaskEnv, name)
+	}
+	ir.CredentialMaskEnv = dedupe(ir.CredentialMaskEnv)
+	ir.VirtualCommands = in.VirtualCommands
 
 	// Caller deny entries must never overlap a writable path: a deny that
 	// overlaps an allow is ambiguous and is rejected instead of guessed.

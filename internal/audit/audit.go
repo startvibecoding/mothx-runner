@@ -24,6 +24,8 @@ type Record struct {
 
 	Backend         string            `json:"backend"`
 	Mode            model.Mode        `json:"mode"`
+	Scope           model.Scope       `json:"scope,omitempty"`
+	Profile         model.Profile     `json:"profile,omitempty"`
 	Enforcement     model.Enforcement `json:"enforcement"`
 	EnforcementGaps []string          `json:"enforcementGaps,omitempty"`
 	Shell           string            `json:"shell,omitempty"`
