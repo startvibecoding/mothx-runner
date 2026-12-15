@@ -667,6 +667,7 @@ func (r *Runner) prepare(ctx context.Context, handle *task.Task, req Request, ov
 		Deny: deny,
 		Argv: p.argv,
 		Env:  p.env,
+		Dir:  p.dir,
 		Tag:  tag,
 	})
 	if err != nil {

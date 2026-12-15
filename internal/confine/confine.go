@@ -25,6 +25,9 @@ type Request struct {
 	Argv []string
 	// Env is the final environment for the child process.
 	Env []string
+	// Dir is the working directory the command should start in. Backends
+	// that change the root (for example FreeBSD jail) must preserve it.
+	Dir string
 	// Tag is a random per-command identifier used by violation attribution.
 	Tag string
 }

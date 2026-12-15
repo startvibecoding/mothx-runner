@@ -26,9 +26,15 @@ func outsideProbePath(name string) string {
 func workspaceRoot(t *testing.T) string {
 	t.Helper()
 	if runtime.GOOS != "windows" {
-		if dir, err := os.MkdirTemp("/var/tmp", "mothx-workspace-"); err == nil {
-			t.Cleanup(func() { _ = os.RemoveAll(dir) })
-			return dir
+		for _, base := range []string{"/var/tmp", "/tmp"} {
+			info, err := os.Lstat(base)
+			if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			if dir, err := os.MkdirTemp(base, "mothx-workspace-"); err == nil {
+				t.Cleanup(func() { _ = os.RemoveAll(dir) })
+				return dir
+			}
 		}
 	}
 	return t.TempDir()

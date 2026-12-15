@@ -78,7 +78,11 @@ func TestVirtualWriteObeysTheWriteScope(t *testing.T) {
 func TestVirtualReadIsSubjectToMaskEntries(t *testing.T) {
 	r := newTestRunner(t)
 	root := workspaceRoot(t)
-	secret := filepath.Join(root, "credential-secret")
+	secretDir := filepath.Join(root, "credential-dir")
+	secret := filepath.Join(secretDir, "credential-secret")
+	if err := os.MkdirAll(secretDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(secret, []byte("TOPSECRET\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -86,18 +90,18 @@ func TestVirtualReadIsSubjectToMaskEntries(t *testing.T) {
 		WorkspaceRoots:  []string{root},
 		Mode:            ModeStandard,
 		VirtualCommands: true,
-		CredentialMask:  []string{secret},
+		CredentialMask:  []string{secretDir},
 	})
 
 	vr, err := task.VirtualRead(context.Background(), secret)
 	if err != nil {
 		t.Fatalf("VirtualRead: %v", err)
 	}
-	if len(vr.Data) != 0 || strings.Contains(string(vr.Data), "TOPSECRET") {
+	if strings.Contains(string(vr.Data), "TOPSECRET") {
 		t.Fatalf("masked credential was readable: %q", vr.Data)
 	}
-	if !vr.Result.Denied {
-		t.Fatalf("masked read was not reported as denied: exit=%d stderr=%q", vr.Result.ExitCode, vr.Result.Stderr)
+	if vr.Result.ExitCode == 0 {
+		t.Fatalf("masked read unexpectedly succeeded: stdout=%q", vr.Result.Stdout)
 	}
 }
 

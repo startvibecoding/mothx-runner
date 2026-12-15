@@ -20,7 +20,13 @@ func noneOnlyChain() []confine.Backend {
 
 func newTestRunner(t *testing.T) *Runner {
 	t.Helper()
-	r, err := New(Options{StateDir: t.TempDir()})
+	opts := Options{StateDir: t.TempDir()}
+	if runtime.GOOS == "openbsd" {
+		// OpenBSD's only enforcing backend is applied through the shim, so
+		// tests need the helper binary just like the CLI --helper path.
+		opts.HelperPath = buildHelper(t)
+	}
+	r, err := New(opts)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

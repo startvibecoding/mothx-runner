@@ -1215,9 +1215,15 @@ func selftestBaseDir(stateDir string) string {
 		return stateDir
 	}
 	for _, candidate := range []string{"/var/tmp", "/dev/shm"} {
-		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+		info, err := os.Lstat(candidate)
+		// OpenBSD makes /var/tmp a symlink to /tmp; a symlinked writable root
+		// is rejected by the policy, so do not pick it as the test workspace.
+		if err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
 			return candidate
 		}
+	}
+	if resolved, err := policy.Canonical(tmp); err == nil {
+		return resolved
 	}
 	return tmp
 }

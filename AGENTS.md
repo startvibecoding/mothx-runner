@@ -84,7 +84,7 @@ mothx-runner/
   - `go test ./...`；涉及并发与进程生命周期的包用 `go test -race ./internal/exec/ ./internal/policy/ ./runner/`
   - 跨平台编译校验：`GOOS=darwin go build ./...`、`GOOS=windows go build ./...`、`GOOS=freebsd go build ./...`
   - 端到端验证入口：`go run ./cmd/mothx-runner doctor` 与 `go run ./cmd/mothx-runner selftest`（逃逸用例集，CI 在各平台虚拟机里跑同一份）
-- **验证环境**：Linux / macOS 用原生 runner；FreeBSD / OpenBSD / NetBSD / DragonFly 用 **QEMU 虚拟机**；Windows 用 QEMU 或原生 runner。统一入口是 `doctor` + `selftest`（JSON 报告）。已实测：macOS 18/0/6、Linux 17/0/7、OpenBSD 17/0/7、FreeBSD 17/0/7、NetBSD none 11/0/13、DragonFly none 11/0/13；NetBSD/DragonFly `failMode=require` 返回 125 拒绝执行。DragonFly 在 Linux 宿主 KVM 上实测，arm64 Mac 上的 TCG 未测。
+- **验证环境**：Linux / macOS 用原生 runner；FreeBSD / OpenBSD / NetBSD / DragonFly 用 **QEMU 虚拟机**；Windows 用 QEMU 或原生 runner。统一入口是 `doctor` + `selftest`（JSON 报告）。已实测：macOS 18/0/6、Linux 17/0/7、OpenBSD 17/0/7、FreeBSD 17/0/7、NetBSD none 11/0/13、DragonFly none 11/0/13；NetBSD/DragonFly `failMode=require` 返回 125 拒绝执行。FreeBSD/OpenBSD guest 内的完整 `go test ./...` 也已通过。DragonFly 在 Linux 宿主 KVM 上实测，arm64 Mac 上的 TCG 未测。
 
 ## 实现要点（踩过的坑，改动前先看）
 
@@ -130,6 +130,8 @@ mothx-runner/
 - **macOS 的 per-user 临时目录在可写集里**：因此测试里的“根外目录”不能用 `t.TempDir()`（它也在这个临时目录下）；用 `/var/tmp` 之类的独立目录。
 - **虚拟命令翻译走同一条执行路径**
 - **csh/tcsh 的 selftest 方言**：output-truncation 等用例必须用 csh 语法（如 `repeat 500 echo ...`），不能用 POSIX 的 `i=0; while ...`；否则在 DragonFly（默认 `/bin/csh`）上报 Illegal variable name，误判为测试失败。：`Task.VirtualRead/Write` 把结构化操作翻译成固定 `/bin/sh -c '/bin/cat "$1" > "$2"'`，路径用 argv 位置参数、数据经 scratch 文件；不拼 shell 文本。`virtualCommands` 默认关、进入任务策略身份；仅 POSIX / `scope=command`，Windows/session/RunOnce 拒绝，单次读上限 64MiB。CLI 用 `virtual` 对象并要求 `--task-id`，输出 `data`/`dataBase64`。
+- **FreeBSD jail 的 jexec 不保留 cwd**：`jexec` 进入 jail 后 cwd 变 `/`；`confine.Request.Dir` 传任务工作目录，freebsd-jail 用 `/bin/sh -c 'cd "$1" || exit 125; shift; exec "$@"'` 恢复，路径只作位置参数。
+- **OpenBSD `/var/tmp` 是符号链接到 `/tmp`**：测试 workspace 与 `selftestBaseDir` 必须跳过符号链接候选；否则策略的“符号链接可写根拒绝”会把测试自己挡掉。OpenBSD 单元测试的 `newTestRunner` 需自动构建 helper（unveil 后端经 shim）。
 - **OpenBSD backend 经 shim 施加 unveil+pledge**：基础 `/` 给 `rx`，可写根 `rwxc`，read-only `rx`，mask `""`，deny-exec `r`；实测后序更具体规则可加/减权限。pledge 的 `execpromises` 传真实 promise，shim 自身加 `error` promise 防止 Go runtime 线程被 pledge 杀进程；helper 缺失 fail-closed，自报 `partial` + `hardlink-alias`。
 - **shim 失败规则不能用裸前缀**：`applyShim` 不再追加 `mothx-runner/shim: ` 通配规则；策略拒绝 exec 时 shim 也打印同一前缀（`permission denied`），裸规则会把 deny-exec 误报成 `launcherFailed`。由后端给出具体失败前缀（unveil/pledge/setrlimit/resource 等）。
 - **FreeBSD jail 必须逐层 carve，且 jail root 要冻成只读 tmpfs**：父 nullfs 挂载内再挂子 nullfs 会 `Resource deadlock avoided`。只挂与可写根无关的兄弟路径为 ro，沿包含可写根的祖先递归，可写根最后 rw；jail root 先挂 tmpfs、创建完 mount target/符号链接后 `mount -u -o ro` 冻结，否则 carve 祖先目录可写（实测 `write-above-root` 与虚拟越界写会逃出）。staging 目录放在 `/var/tmp` 且不能被可写根包含。deny：read-only 自挂 `null-ro`、deny-exec 自挂 `null-ro-noexec`、mask 目录 tmpfs 空视图（gap `mask-directory-empty-view`），mask 文件 fail-closed。root-only；Caps `DenyEntries/DenyExec=true`；FreeBSD guest selftest 17/0/7。

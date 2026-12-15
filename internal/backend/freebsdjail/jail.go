@@ -175,8 +175,16 @@ func (b *Backend) Confine(ctx context.Context, req confine.Request) (*confine.Co
 			break
 		}
 	}
+	argv := append([]string{jexecBin, name}, req.Argv...)
+	if req.Dir != "" && req.Dir != "/" {
+		// jexec enters the jail with cwd "/"; cd back to the requested task
+		// directory (mounted at the same absolute path) before exec'ing the
+		// command. Paths are positional parameters, never shell text.
+		wrapped := []string{jexecBin, name, "/bin/sh", "-c", `cd "$1" || exit 125; shift; exec "$@"`, "mothx-cwd", req.Dir}
+		argv = append(wrapped, req.Argv...)
+	}
 	return &confine.ConfinedArgv{
-		Argv:        append([]string{jexecBin, name}, req.Argv...),
+		Argv:        argv,
 		Backend:     b.Name(),
 		Enforcement: model.EnforcementPartial,
 		Gaps:        gaps,
