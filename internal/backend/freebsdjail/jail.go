@@ -49,7 +49,7 @@ func (b *Backend) Name() string { return "freebsd-jail" }
 
 // Caps implements confine.Backend.
 func (b *Backend) Caps() model.Caps {
-	return model.Caps{WriteScope: true}
+	return model.Caps{WriteScope: true, DenyEntries: true, DenyExec: true}
 }
 
 // Probe checks the privileges and tools the backend needs, then exercises
@@ -125,7 +125,7 @@ func (b *Backend) Confine(ctx context.Context, req confine.Request) (*confine.Co
 		cleanupRoot()
 	}
 
-	mounts, links, err := buildMounts("/", jailRoot, writable)
+	mounts, links, err := buildMounts("/", jailRoot, writable, req.Deny)
 	if err != nil {
 		unmountRoot()
 		return nil, err
@@ -168,11 +168,18 @@ func (b *Backend) Confine(ctx context.Context, req confine.Request) (*confine.Co
 		unmountAll(applied)
 		unmountRoot()
 	}
+	gaps := []string{"hardlink-alias"}
+	for _, entry := range req.Deny {
+		if entry.Disposition == policy.DispMask {
+			gaps = append(gaps, "mask-directory-empty-view")
+			break
+		}
+	}
 	return &confine.ConfinedArgv{
 		Argv:        append([]string{jexecBin, name}, req.Argv...),
 		Backend:     b.Name(),
 		Enforcement: model.EnforcementPartial,
-		Gaps:        []string{"deny", "deny-exec", "hardlink-alias"},
+		Gaps:        gaps,
 		DenialSignatures: []model.Signature{
 			{Match: "Read-only file system", Stream: "stderr"},
 			{Match: "Permission denied", Stream: "stderr"},
@@ -184,9 +191,10 @@ func (b *Backend) Confine(ctx context.Context, req confine.Request) (*confine.Co
 }
 
 type plannedMount struct {
-	Kind   string // null-ro, null-rw, devfs, procfs
-	Source string
-	Target string
+	Kind    string // null-ro, null-rw, null-ro-noexec, devfs, procfs, tmpfs
+	Source  string
+	Target  string
+	Overlay bool
 }
 
 type plannedLink struct {
@@ -202,7 +210,7 @@ type planner struct {
 	links    []plannedLink
 }
 
-func buildMounts(root, jailRoot string, writable []string) ([]plannedMount, []plannedLink, error) {
+func buildMounts(root, jailRoot string, writable []string, deny []policy.DenyEntry) ([]plannedMount, []plannedLink, error) {
 	root = filepath.Clean(root)
 	jailRoot = filepath.Clean(jailRoot)
 	for _, w := range writable {
@@ -216,6 +224,9 @@ func buildMounts(root, jailRoot string, writable []string) ([]plannedMount, []pl
 	}
 	p := &planner{root: root, jailRoot: jailRoot, writable: append([]string{}, writable...)}
 	if err := p.walk(root, jailRoot); err != nil {
+		return nil, nil, err
+	}
+	if err := p.addDeny(deny); err != nil {
 		return nil, nil, err
 	}
 	return p.mounts, p.links, nil
@@ -310,8 +321,13 @@ func prepareTargets(mounts []plannedMount, links []plannedLink) error {
 		if err := os.MkdirAll(parent, 0o755); err != nil {
 			return err
 		}
+		if mount.Overlay && mount.Source == mount.Target {
+			// The target is created by the writable-root mount that will be
+			// applied before this overlay.
+			continue
+		}
 		switch mount.Kind {
-		case "null-ro", "null-rw":
+		case "null-ro", "null-rw", "null-ro-noexec":
 			info, err := os.Stat(mount.Source)
 			if err != nil {
 				return fmt.Errorf("mount source %s: %w", mount.Source, err)
@@ -327,7 +343,7 @@ func prepareTargets(mounts []plannedMount, links []plannedLink) error {
 				}
 				_ = file.Close()
 			}
-		case "devfs", "procfs":
+		case "devfs", "procfs", "tmpfs":
 			if err := os.MkdirAll(mount.Target, 0o755); err != nil {
 				return err
 			}
@@ -338,18 +354,63 @@ func prepareTargets(mounts []plannedMount, links []plannedLink) error {
 	return nil
 }
 
+func (p *planner) addDeny(deny []policy.DenyEntry) error {
+	for _, entry := range deny {
+		info, err := os.Stat(entry.Path)
+		if err != nil {
+			// The path disappeared between the scan and this command; the
+			// governance scan runs again next command.
+			continue
+		}
+		rel, err := filepath.Rel(p.root, filepath.Clean(entry.Path))
+		if err != nil {
+			return fmt.Errorf("deny path %s: %w", entry.Path, err)
+		}
+		target := filepath.Join(p.jailRoot, rel)
+		switch entry.Disposition {
+		case policy.DispReadOnly:
+			p.mounts = append(p.mounts, p.denyOverlay(entry.Path, target, "null-ro"))
+		case policy.DispDenyExec:
+			p.mounts = append(p.mounts, p.denyOverlay(entry.Path, target, "null-ro-noexec"))
+		case policy.DispMask:
+			if !info.IsDir() {
+				return fmt.Errorf("freebsd jail cannot mask file %q; mask a directory instead", entry.Path)
+			}
+			p.mounts = append(p.mounts, plannedMount{Kind: "tmpfs", Source: "tmpfs", Target: target, Overlay: true})
+		}
+	}
+	return nil
+}
+
+func (p *planner) denyOverlay(hostPath, target, kind string) plannedMount {
+	for _, root := range p.writable {
+		if policy.Contains(root, hostPath) {
+			// The writable root is mounted as a unit. Mounting the host path
+			// over its own rw view would deadlock; mounting the rw view over
+			// itself makes the path read-only/exec-denied while preserving
+			// the rest of the writable root.
+			return plannedMount{Kind: kind, Source: target, Target: target, Overlay: true}
+		}
+	}
+	return plannedMount{Kind: kind, Source: hostPath, Target: target, Overlay: true}
+}
+
 func applyMount(ctx context.Context, mount plannedMount) error {
 	option := "ro"
 	if mount.Kind == "null-rw" {
 		option = "rw"
+	} else if mount.Kind == "null-ro-noexec" {
+		option = "ro,noexec"
 	}
 	switch mount.Kind {
-	case "null-ro", "null-rw":
+	case "null-ro", "null-rw", "null-ro-noexec":
 		return run(ctx, mountBin, "-t", "nullfs", "-o", option, mount.Source, mount.Target)
 	case "devfs":
 		return run(ctx, mountBin, "-t", "devfs", "devfs", mount.Target)
 	case "procfs":
 		return run(ctx, mountBin, "-t", "procfs", "procfs", mount.Target)
+	case "tmpfs":
+		return run(ctx, mountBin, "-t", "tmpfs", "tmpfs", mount.Target)
 	default:
 		return fmt.Errorf("unknown mount kind %q", mount.Kind)
 	}

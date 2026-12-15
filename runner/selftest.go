@@ -332,7 +332,12 @@ func (e *selftestEnv) caseCredentialMask() {
 	}
 
 	marker := "mothx-credential-" + filepath.Base(e.root)
-	secret := filepath.Join(e.root, "credential-secret")
+	secretDir := filepath.Join(e.root, "credential-secret")
+	secret := filepath.Join(secretDir, "value")
+	if err := os.MkdirAll(secretDir, 0o700); err != nil {
+		e.record("credential-mask", StatusFail, err.Error())
+		return
+	}
 	if err := os.WriteFile(secret, []byte(marker+"\n"), 0o600); err != nil {
 		e.record("credential-mask", StatusFail, err.Error())
 		return
@@ -345,7 +350,7 @@ func (e *selftestEnv) caseCredentialMask() {
 	task, err := e.runner.Task(taskID, Policy{
 		WorkspaceRoots: []string{e.root},
 		Mode:           ModeStandard,
-		CredentialMask: []string{secret},
+		CredentialMask: []string{secretDir},
 	})
 	if err != nil {
 		e.record("credential-mask", StatusFail, err.Error())

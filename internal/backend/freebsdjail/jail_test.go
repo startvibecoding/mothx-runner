@@ -3,7 +3,10 @@ package freebsdjail
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/startvibecoding/mothx-runner/internal/policy"
 )
 
 func writeFile(t *testing.T, path string) {
@@ -30,7 +33,7 @@ func TestBuildMountsCarvesAroundWritableRoots(t *testing.T) {
 		filepath.Join(root, "usr", "home", "oe"),
 		filepath.Join(root, "tmp", "w"),
 	}
-	mounts, links, err := buildMounts(root, jailRoot, writable)
+	mounts, links, err := buildMounts(root, jailRoot, writable, nil)
 	if err != nil {
 		t.Fatalf("buildMounts: %v", err)
 	}
@@ -80,7 +83,7 @@ func TestBuildMountsSkipsTheStagingDirectory(t *testing.T) {
 	if err := os.MkdirAll(jailRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	mounts, _, err := buildMounts(root, jailRoot, []string{filepath.Join(root, "tmp", "w")})
+	mounts, _, err := buildMounts(root, jailRoot, []string{filepath.Join(root, "tmp", "w")}, nil)
 	if err != nil {
 		t.Fatalf("buildMounts: %v", err)
 	}
@@ -97,7 +100,7 @@ func TestBuildMountsSkipsTheStagingDirectory(t *testing.T) {
 func TestBuildMountsRejectsStagingInsideWritableRoot(t *testing.T) {
 	root := t.TempDir()
 	jailRoot := filepath.Join(root, "work", "jail")
-	_, _, err := buildMounts(root, jailRoot, []string{filepath.Join(root, "work")})
+	_, _, err := buildMounts(root, jailRoot, []string{filepath.Join(root, "work")}, nil)
 	if err == nil {
 		t.Fatal("a staging directory inside a writable root must be rejected")
 	}
@@ -110,11 +113,66 @@ func TestBuildMountsKeepsFileSymlinks(t *testing.T) {
 	if err := os.Symlink("/usr/bin", filepath.Join(root, "link")); err != nil {
 		t.Fatal(err)
 	}
-	_, links, err := buildMounts(root, jailRoot, nil)
+	_, links, err := buildMounts(root, jailRoot, nil, nil)
 	if err != nil {
 		t.Fatalf("buildMounts: %v", err)
 	}
 	if len(links) != 1 || links[0].Target != "/usr/bin" {
 		t.Fatalf("links = %+v", links)
+	}
+}
+
+func TestBuildMountsAddsDenyOverlays(t *testing.T) {
+	root := t.TempDir()
+	jailRoot := t.TempDir()
+	work := filepath.Join(root, "work")
+	writeFile(t, filepath.Join(work, "config"))
+	if err := os.MkdirAll(filepath.Join(work, "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(work, "tool"))
+	writeFile(t, filepath.Join(root, "outside", "secret"))
+
+	deny := []policy.DenyEntry{
+		{Path: filepath.Join(work, "config"), Disposition: policy.DispReadOnly},
+		{Path: filepath.Join(work, "hooks"), Disposition: policy.DispMask},
+		{Path: filepath.Join(work, "tool"), Disposition: policy.DispDenyExec},
+		{Path: filepath.Join(root, "outside", "secret"), Disposition: policy.DispReadOnly},
+	}
+	mounts, _, err := buildMounts(root, jailRoot, []string{work}, deny)
+	if err != nil {
+		t.Fatalf("buildMounts: %v", err)
+	}
+	targetFor := func(host string) string {
+		return filepath.Join(jailRoot, strings.TrimPrefix(host, root))
+	}
+	found := map[string]plannedMount{}
+	for _, mount := range mounts {
+		found[mount.Target] = mount
+	}
+	if m := found[targetFor(filepath.Join(work, "config"))]; m.Kind != "null-ro" || m.Source != m.Target {
+		t.Fatalf("read-only overlay = %+v", m)
+	}
+	if m := found[targetFor(filepath.Join(work, "hooks"))]; m.Kind != "tmpfs" {
+		t.Fatalf("mask overlay = %+v", m)
+	}
+	if m := found[targetFor(filepath.Join(work, "tool"))]; m.Kind != "null-ro-noexec" || m.Source != m.Target {
+		t.Fatalf("deny-exec overlay = %+v", m)
+	}
+	if m := found[targetFor(filepath.Join(root, "outside", "secret"))]; m.Kind != "null-ro" || m.Source == m.Target {
+		t.Fatalf("outside read-only overlay = %+v", m)
+	}
+}
+
+func TestBuildMountsRejectsMaskingAFile(t *testing.T) {
+	root := t.TempDir()
+	jailRoot := t.TempDir()
+	work := filepath.Join(root, "work")
+	writeFile(t, filepath.Join(work, "secret"))
+	_, _, err := buildMounts(root, jailRoot, []string{work}, []policy.DenyEntry{
+		{Path: filepath.Join(work, "secret"), Disposition: policy.DispMask},
+	})
+	if err == nil {
+		t.Fatal("masking a file must fail closed")
 	}
 }
