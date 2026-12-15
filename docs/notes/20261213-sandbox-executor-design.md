@@ -38,6 +38,7 @@
 - v2.31 修订（FreeBSD 实测修复）：FreeBSD 14.5 arm64 guest 实测 `freebsd-jail`：`doctor` 后端 available，`selftest` 14 passed / 0 failed / 10 skipped（skip 为 deny/deny-exec 不支持、deny-default、hardlink、Windows 专项），jail/mount 清理后无残留。实测发现并修复一个关键漏洞：只靠 nullfs carve 时，**jail root 中为 carve 祖先创建的普通目录是可写的**（宿主 jail root 目录），导致 `write-above-root` 与虚拟命令越界写成功；现在先把 jail root 挂成 tmpfs，创建完 mount target/符号链接后 `mount -u -o ro` 冻结 tmpfs，再挂子挂载。这样祖先目录不可写，写作用域成立。当前仍只强制写作用域；`deny`/`deny-exec` 未表达，按 gap 自报
 - v2.32 修订（FreeBSD deny carveout）：FreeBSD `freebsd-jail` 补齐 deny 处置：①可写根内/外的 `read-only` 用在同一路径上自挂 `nullfs -o ro`（源和目标都取 jail 内路径；可写根整体 rw 挂载不被破坏），写拒绝、读保留；②`deny-exec` 用自挂 `nullfs -o ro,noexec`（实测 `execvp: Permission denied`，结果 `denied=true`、`launcherFailed` 不置位）；③`mask` 目录用 tmpfs 覆盖，内容不可见但目录本身仍可 `readdir`（空目录视图），结果自报 gap `mask-directory-empty-view`；④`mask` 文件无法用该挂载机制可靠拒绝读，选择 **fail-closed** 并报错提示改为 mask 目录，不静默放行。⑤Caps 升为 `DenyEntries/DenyExec=true`；FreeBSD guest selftest 17 passed / 0 failed / 7 skipped（deny-default、hardlink、5 Windows）；credential-mask selftest 改为目录，覆盖跨后端 mask 目录语义
 - v2.33 修订（NetBSD 实测）：NetBSD 10.2 arm64（evbarm-aarch64 gzimg）在 QEMU/HVF 中启动，root SSH 可用；`doctor` 正确报告只有 `none`，提示 no backend can enforce write scope；`selftest` 11 passed / 0 failed / 13 skipped（skip 均为无 enforcing backend 或 Windows 专项），functional 用例（读写、scratch、超时、异步 job、session、process、virtual）通过；`failMode=require` 时 runner 拒绝启动并返回 125，未静默无沙箱执行。DragonFly 只有 x86_64，需 arm64 Mac 上 TCG 模拟，未在本轮测试；NetBSD 仍按 §6.4 的 none + 明确降级处理
+- v2.34 修订（DragonFly 实测）：DragonFly 6.4.2 x86_64 在 Linux 宿主 QEMU/KVM 下启动（TCG 在 arm64 Mac 上未测），root SSH 可用；`doctor` 正确报告只有 `none`，默认 shell 为 `/bin/csh`；`selftest` 11 passed / 0 failed / 13 skipped；`failMode=require` 返回 125 拒绝执行。实测中发现 `output-truncation` 用例用 POSIX shell 语法导致 csh 下 `Illegal variable name`，已让 selftest 在 csh/tcsh 下改用 `repeat 500 echo 0123456789`；这是测试脚本方言问题，不是后端失败。DragonFly 仍按 §6.4 的 none + 明确降级处理
 
 ## v2 变更摘要
 
@@ -625,7 +626,7 @@ runner
 - **capsicum**：`cap_enter()` 后只能通过已打开 fd 访问资源，对任意 shell 不友好，未实现。
 - **chroot + setuid**：需 root，不隔离网络与进程，未实现。
 
-**NetBSD（已实测）/ DragonFly**：暂无与 unveil/pledge 等价的轻量机制，先落 `none` + 明确降级上报，接口预留。NetBSD 10.2 arm64 guest 实测 `doctor` 只有 none、`selftest` 11/0/13、`failMode=require` 返回 125 拒绝执行；DragonFly 仅 x86_64，未在 arm64 Mac 上做 TCG 测试。
+**NetBSD / DragonFly（均已实测）**：暂无与 unveil/pledge 等价的轻量机制，先落 `none` + 明确降级上报，接口预留。NetBSD 10.2 arm64 guest 与 DragonFly 6.4.2 x86_64（Linux 宿主 KVM）均实测 `doctor` 只有 none、`selftest` 11/0/13、`failMode=require` 返回 125 拒绝执行；DragonFly 默认 shell 为 csh，selftest 已按其方言生成截断用例。
 
 **BSD 通用兜底**：rlimit + 环境裁剪 + 独立进程组 + 工作目录校验。**不是安全边界**，结果必须标记 `degraded: fs`（网络不隔离是既定事实，不进降级列表）。
 
@@ -941,7 +942,7 @@ mothx-runner/
 | P0 | 抽取 PolicyIR + 平台链/协商 + `ConfinedArgv` 接缝 + 执行器 + **最小任务级 scratch**；**公开 SDK（`runner/`）+ CLI 骨架（`exec` / `doctor` / `selftest`）**；迁移 Linux（bwrap 极简 profile）与 macOS（写作用域 profile），行为对齐现状 | 现有 mothx 测试全绿 + 适用子集的逃逸用例在这两个后端通过 + `selftest` 在 Linux/macOS 跑通 |
 | P1 | Shell 层（候选链/能力/回退）+ `doctor` + `enforcement`/降级结构化上报 + **强制 deny 集** + 提权编排 + **任务级延续性**（scratch/cache/cwd/env + deny 刷新） | shell 能力矩阵测试 + 各平台候选链测试 + 持久化/容器用例 + 提权编排用例 + 任务延续性用例 |
 | P2 | Windows：write-restricted token（确定性 SID）+ 低完整性 + DACL + Job Object（含 deny carveout 预 materialize、default DACL 管道修复）；PowerShell → busybox → cmd 链（§7.1、§7.3.1） | Windows 逃逸用例集 + 进程树/breakaway 用例 + Windows/PowerShell 专项用例 |
-| P3 | Linux landlock 回退（老 ABI 自报 partial）；OpenBSD unveil + pledge（**已实现并实测**）；FreeBSD jail（**root-only write scope + deny carveout 已实现并实测；mask 文件 fail-closed**），capsicum 未实现；NetBSD/DragonFly 明确 none（NetBSD 已实测） | 对应平台（真实虚拟机）逃逸用例集 + 降级路径测试 |
+| P3 | Linux landlock 回退（老 ABI 自报 partial）；OpenBSD unveil + pledge（**已实现并实测**）；FreeBSD jail（**root-only write scope + deny carveout 已实现并实测；mask 文件 fail-closed**），capsicum 未实现；NetBSD/DragonFly 明确 none（均已实测） | 对应平台（真实虚拟机）逃逸用例集 + 降级路径测试 |
 | P4 | 可选加固（seccomp + 两阶段自举）、违规归因（macOS 已实现）、资源限制（cgroups/rlimit/Job）、PTY、审计日志 | 归因用例 + 限制生效用例 + 审计脱敏用例 |
 | P5（可选） | 凭据掩码（opt-in，**已实现**）；`session`/`process` 作用域（**已实现**）；虚拟命令翻译（**已实现**）。网络隔离整体不在当前路线内，见 §5.4 | 各自独立验收，不阻塞主线 |
 

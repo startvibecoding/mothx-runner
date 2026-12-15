@@ -1188,6 +1188,8 @@ func (e *selftestEnv) sleepCommand(seconds int) string {
 
 func (e *selftestEnv) truncationCommand() string {
 	switch {
+	case e.shellFamily == "csh" || e.shellFamily == "tcsh":
+		return "repeat 500 echo 0123456789"
 	case e.report.GOOS != "windows":
 		return "i=0; while [ $i -lt 500 ]; do echo 0123456789; i=$((i+1)); done"
 	case e.shellFamily == "cmd":
