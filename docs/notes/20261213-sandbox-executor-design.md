@@ -34,6 +34,7 @@
 - v2.27 修订（虚拟命令翻译）：P5 的虚拟命令翻译已实现并实测。①策略新增 opt-in `virtualCommands`（默认 false，进入任务策略身份）。②SDK 提供 `Task.VirtualRead` / `Task.VirtualWrite`；CLI 通过 `virtual: {"op":"read|write","path":...,"data|dataBase64":...}` 且要求 `--task-id`，两者共用 SDK 逻辑，没有第二套执行路径。③翻译是固定的 POSIX 原语 `/bin/sh -c '/bin/cat "$1" > "$2"'`，路径作为 argv 位置参数传入，不做 shell 插值；读结果与写输入都通过任务 scratch 文件传递。④虚拟读仍遵守 mask/credentialMask（读默认全开是契约）；虚拟写遵守写作用域、deny 集、profile、deny-default 与凭据掩码。⑤仅 POSIX / `scope=command`；Windows、session、RunOnce 显式拒绝；单次虚拟读上限 64MiB。⑥selftest 增加 `virtual-commands`（macOS 18 passed / 0 failed / 6 skipped，Linux 17 / 0 / 7）
 - v2.28 修订（SDK 可用性）：`Options.Auditor` 从内部类型改为公开的 `runner.Auditor`，并提供 `runner.AuditRecord`（公开别名）与 `runner.AuditorFunc`，SDK 调用方不再需要（也无法）导入 internal 包；新增可运行的 `examples/sdk`（覆盖 command/session/process、虚拟读写、凭据掩码、deny-default、审计与提权示例）
 - v2.29 修订（OpenBSD 实测与实现）：OpenBSD 7.9 arm64 在 QEMU/HVF 中完成安装并实测，`openbsd-unveil` 后端已实现：①基于 `unveil(2)` 的路径表：`/` 给 `rx`（读+执行），每个可写根给 `rwxc`，`read-only` 给 `rx`，`mask` 给空权限，`deny-exec` 给 `r`（可读不可执行）；实测**更具体的后序规则可以加权限也可以减权限**，修正了旧稿"unveil 不可撤销、deny 只能靠不 unveil"的假设。②`pledge(2)` 在 shim 中完成：shim 自身加 `error` promise（Go runtime 的线程可能触发未列出的 syscall，返回 ENOSYS 而不是杀进程），`execpromises` 把真实 promise（含 `inet`）交给目标。③后端经 shim 施加，helper 缺失即 fail-closed；自报 `enforcement: partial` + gap `hardlink-alias`。④OpenBSD guest selftest：17 passed / 0 failed / 7 skipped（skip 为 5 个 Windows 专项、deny-default 与 hardlink 已知缺口）；⑤修正 `applyShim` 原先追加的裸 `mothx-runner/shim: ` 通配规则：策略拒绝 `exec` 时 shim 也打印该前缀，会被误报为 `launcherFailed`；现在由各后端给出具体失败前缀，OpenBSD 的 deny-exec 正确报 `denied` 而不是启动失败。FreeBSD 仍为 none（jail/capsicum 未实现），NetBSD/DragonFly 仍为 none
+- v2.30 修订（FreeBSD 后端实现）：FreeBSD `freebsd-jail` 后端已实现（root-only，write scope 部分）：①不把 `/` 整体 nullfs 挂进 jail root，而是**逐层 carve**：只挂与可写根无关的兄弟路径为 `nullfs -o ro`，沿包含可写根的祖先目录递归，可写根最后挂 `nullfs -o rw`；这样避开 FreeBSD 在“父 nullfs 内再挂子 nullfs”时的 `Resource deadlock avoided`。②每命令建立独立 jail root（`/var/tmp/mothx-jail-*`）、挂载 `/dev` devfs 与 `/proc` procfs、符号链接按原 target 复制，然后 `jail -c ... persist=1`，命令以 `jexec <name> <argv>` 启动；结束后 `jail -r`、逆序 `umount -f`、删 root。③仅 root 可用，非 root 时探针失败回退 none；占位目录若落在可写根内直接拒绝。④暂时只强制写作用域；仅读/`mask`/`deny-exec` 不在挂载布局中表达，`Caps.DenyEntries/DenyExec` 为 false，结果自报 gap `deny`、`deny-exec`、`hardlink-alias`。⑤单元测试覆盖 carve 决策（祖先不整体挂载、staging 目录跳过、staging 落在可写根拒绝、符号链接保留）；FreeBSD guest 运行时实测在 Mac tasker 恢复后补做，本轮未把未实测写成通过
 
 ## v2 变更摘要
 
@@ -613,10 +614,12 @@ runner
 - Go shim 自身额外使用 `error` promise，让 runtime 线程未列出的 syscall 返回 ENOSYS 而不是杀进程；`execpromises` 把真实 promise 交给目标命令。
 - 后端通过 `mothx-runner shim` 施加，helper 缺失即 fail-closed；自报 `partial` + `hardlink-alias` gap。
 
-**FreeBSD**
-- **jail**：隔离最强（chroot 语义、进程、网络栈 vnet、`enforce_statfs`），但需要 root 或宿主预配置。适合"runner 以服务方式运行"。
-- **capsicum**：`cap_enter()` 后只能通过已打开 fd 访问资源。对"跑任意 shell 脚本"不友好，可作为受限 helper 模式（预打开项目目录与工具目录，`fexecve` 起 shell）。
-- **chroot + setuid**：需 root，不隔离网络与进程，仅 L3。
+**FreeBSD（`freebsd-jail`，root-only，写作用域已实现）**
+- **jail**：需要 root；后端为每条命令创建一个 jail root，用**逐层 carve** 的 nullfs 挂载避免“父 nullfs 内再挂子 nullfs”的 `Resource deadlock avoided`：可写根的祖先目录递归、其兄弟路径只读挂载，可写根最后 rw 挂载；`/dev` 用 devfs、`/proc` 用 procfs，符号链接复制原 target。
+- 命令以 `jexec <jail> <argv>` 启动，结束后 `jail -r`、逆序 `ufs` 卸载并删除 jail root。非 root 或工具缺失时探针失败，按 fail mode 回退。
+- **只强制写作用域**：`Caps.DenyEntries/DenyExec` 为 false；仅读/mask/deny-exec 尚未在挂载布局中表达，结果自报 `deny`/`deny-exec`/`hardlink-alias` gap，不谎报 full。
+- **capsicum**：`cap_enter()` 后只能通过已打开 fd 访问资源，对任意 shell 不友好，未实现。
+- **chroot + setuid**：需 root，不隔离网络与进程，未实现。
 
 **NetBSD / DragonFly**：暂无与 unveil/pledge 等价的轻量机制，先落 `none` + 明确降级上报，接口预留。
 
@@ -934,7 +937,7 @@ mothx-runner/
 | P0 | 抽取 PolicyIR + 平台链/协商 + `ConfinedArgv` 接缝 + 执行器 + **最小任务级 scratch**；**公开 SDK（`runner/`）+ CLI 骨架（`exec` / `doctor` / `selftest`）**；迁移 Linux（bwrap 极简 profile）与 macOS（写作用域 profile），行为对齐现状 | 现有 mothx 测试全绿 + 适用子集的逃逸用例在这两个后端通过 + `selftest` 在 Linux/macOS 跑通 |
 | P1 | Shell 层（候选链/能力/回退）+ `doctor` + `enforcement`/降级结构化上报 + **强制 deny 集** + 提权编排 + **任务级延续性**（scratch/cache/cwd/env + deny 刷新） | shell 能力矩阵测试 + 各平台候选链测试 + 持久化/容器用例 + 提权编排用例 + 任务延续性用例 |
 | P2 | Windows：write-restricted token（确定性 SID）+ 低完整性 + DACL + Job Object（含 deny carveout 预 materialize、default DACL 管道修复）；PowerShell → busybox → cmd 链（§7.1、§7.3.1） | Windows 逃逸用例集 + 进程树/breakaway 用例 + Windows/PowerShell 专项用例 |
-| P3 | Linux landlock 回退（老 ABI 自报 partial）；OpenBSD unveil + pledge（**已实现**）；FreeBSD jail / capsicum（未实现） | 对应平台（真实虚拟机）逃逸用例集 + 降级路径测试 |
+| P3 | Linux landlock 回退（老 ABI 自报 partial）；OpenBSD unveil + pledge（**已实现**）；FreeBSD jail（**root-only write scope 已实现，deny 未表达**），capsicum 未实现 | 对应平台（真实虚拟机）逃逸用例集 + 降级路径测试 |
 | P4 | 可选加固（seccomp + 两阶段自举）、违规归因（macOS 已实现）、资源限制（cgroups/rlimit/Job）、PTY、审计日志 | 归因用例 + 限制生效用例 + 审计脱敏用例 |
 | P5（可选） | 凭据掩码（opt-in，**已实现**）；`session`/`process` 作用域（**已实现**）；虚拟命令翻译（**已实现**）。网络隔离整体不在当前路线内，见 §5.4 | 各自独立验收，不阻塞主线 |
 
