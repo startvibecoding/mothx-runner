@@ -84,7 +84,7 @@ mothx-runner/
   - `go test ./...`；涉及并发与进程生命周期的包用 `go test -race ./internal/exec/ ./internal/policy/ ./runner/`
   - 跨平台编译校验：`GOOS=darwin go build ./...`、`GOOS=windows go build ./...`、`GOOS=freebsd go build ./...`
   - 端到端验证入口：`go run ./cmd/mothx-runner doctor` 与 `go run ./cmd/mothx-runner selftest`（逃逸用例集，CI 在各平台虚拟机里跑同一份）
-- **验证环境**：Linux / macOS 用原生 runner；FreeBSD / OpenBSD / NetBSD / DragonFly 用 **QEMU 虚拟机**；Windows 用 QEMU 或原生 runner。统一入口是 `doctor` + `selftest`（JSON 报告）。
+- **验证环境**：Linux / macOS 用原生 runner；FreeBSD / OpenBSD / NetBSD / DragonFly 用 **QEMU 虚拟机**；Windows 用 QEMU 或原生 runner。统一入口是 `doctor` + `selftest`（JSON 报告）。已实测：macOS 18/0/6、Linux 17/0/7、OpenBSD 17/0/7、FreeBSD 17/0/7、NetBSD none 11/0/13；NetBSD `failMode=require` 返回 125 拒绝执行。DragonFly 仅 x86_64，未在 arm64 Mac 上做 TCG 测试。
 
 ## 实现要点（踩过的坑，改动前先看）
 
