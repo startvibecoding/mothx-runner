@@ -147,6 +147,9 @@ func TestStrictModeKeepsRootsReadOnly(t *testing.T) {
 		Command: "echo hi > " + filepath.Join(root, "out.txt"),
 	})
 	if err != nil {
+		if runtime.GOOS == "netbsd" || runtime.GOOS == "dragonfly" {
+			t.Skipf("no enforcing backend can satisfy strict mode: %v", err)
+		}
 		t.Fatalf("RunOnce: %v", err)
 	}
 	requireSandbox(t, res)

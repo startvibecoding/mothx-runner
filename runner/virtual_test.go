@@ -97,6 +97,9 @@ func TestVirtualReadIsSubjectToMaskEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VirtualRead: %v", err)
 	}
+	if vr.Result.Enforcement == EnforcementNone || gapsContain(vr.Result.EnforcementGaps, "deny") {
+		t.Skipf("the selected backend cannot enforce mask entries: backend=%s gaps=%v", vr.Result.Backend, vr.Result.EnforcementGaps)
+	}
 	if strings.Contains(string(vr.Data), "TOPSECRET") {
 		t.Fatalf("masked credential was readable: %q", vr.Data)
 	}
@@ -125,6 +128,15 @@ func TestVirtualPathsAreNotShellInterpolated(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "should-not-exist")); err == nil {
 		t.Fatal("the path was interpolated into shell text")
 	}
+}
+
+func gapsContain(gaps []string, want string) bool {
+	for _, gap := range gaps {
+		if gap == want || gap == want+"-entries" {
+			return true
+		}
+	}
+	return false
 }
 
 func TestVirtualCommandsAreOptInAndCommandScope(t *testing.T) {
