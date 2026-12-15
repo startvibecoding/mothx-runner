@@ -71,6 +71,11 @@ func (b *Backend) Probe(ctx context.Context) error {
 		return fmt.Errorf("jail probe root: %w", err)
 	}
 	defer os.RemoveAll(root)
+	if err := run(ctx, mountBin, "-t", "tmpfs", "tmpfs", root); err != nil {
+		return fmt.Errorf("tmpfs probe: %w", err)
+	}
+	defer func() { _ = run(context.Background(), umountBin, "-f", root) }()
+
 	target := filepath.Join(root, "etc")
 	if err := os.MkdirAll(target, 0o755); err != nil {
 		return err
@@ -78,7 +83,10 @@ func (b *Backend) Probe(ctx context.Context) error {
 	if err := run(ctx, mountBin, "-t", "nullfs", "-o", "ro", "/etc", target); err != nil {
 		return fmt.Errorf("nullfs probe: %w", err)
 	}
-	_ = run(ctx, umountBin, "-f", target)
+	defer func() { _ = run(context.Background(), umountBin, "-f", target) }()
+	if err := run(ctx, mountBin, "-u", "-o", "ro", root); err != nil {
+		return fmt.Errorf("freeze probe tmpfs: %w", err)
+	}
 
 	name, err := jailName()
 	if err != nil {
@@ -108,29 +116,36 @@ func (b *Backend) Confine(ctx context.Context, req confine.Request) (*confine.Co
 		return nil, fmt.Errorf("create jail root: %w", err)
 	}
 	cleanupRoot := func() { _ = os.RemoveAll(jailRoot) }
+	if err := run(ctx, mountBin, "-t", "tmpfs", "tmpfs", jailRoot); err != nil {
+		cleanupRoot()
+		return nil, fmt.Errorf("mount jail tmpfs: %w", err)
+	}
+	unmountRoot := func() {
+		_ = run(context.Background(), umountBin, "-f", jailRoot)
+		cleanupRoot()
+	}
 
 	mounts, links, err := buildMounts("/", jailRoot, writable)
 	if err != nil {
-		cleanupRoot()
+		unmountRoot()
 		return nil, err
 	}
-	var applied []plannedMount
-	for _, link := range links {
-		if err := os.MkdirAll(filepath.Dir(link.Link), 0o755); err != nil {
-			unmountAll(applied)
-			cleanupRoot()
-			return nil, err
-		}
-		if err := os.Symlink(link.Target, link.Link); err != nil {
-			unmountAll(applied)
-			cleanupRoot()
-			return nil, fmt.Errorf("link %s: %w", link.Link, err)
-		}
+	if err := prepareTargets(mounts, links); err != nil {
+		unmountRoot()
+		return nil, err
 	}
+	// Freeze the tmpfs itself. Ancestor directories that had to be carved are
+	// now read-only, so a root process inside the jail cannot create files in
+	// them; the writable roots are separate rw mounts on top.
+	if err := run(ctx, mountBin, "-u", "-o", "ro", jailRoot); err != nil {
+		unmountRoot()
+		return nil, fmt.Errorf("freeze jail tmpfs: %w", err)
+	}
+	var applied []plannedMount
 	for _, mount := range mounts {
 		if err := applyMount(ctx, mount); err != nil {
 			unmountAll(applied)
-			cleanupRoot()
+			unmountRoot()
 			return nil, err
 		}
 		applied = append(applied, mount)
@@ -151,7 +166,7 @@ func (b *Backend) Confine(ctx context.Context, req confine.Request) (*confine.Co
 	cleanup := func() {
 		_ = run(context.Background(), jailBin, "-r", name)
 		unmountAll(applied)
-		cleanupRoot()
+		unmountRoot()
 	}
 	return &confine.ConfinedArgv{
 		Argv:        append([]string{jexecBin, name}, req.Argv...),
@@ -281,42 +296,59 @@ func (p *planner) containsWritable(path string) bool {
 	return false
 }
 
-func applyMount(ctx context.Context, mount plannedMount) error {
-	parent := filepath.Dir(mount.Target)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return err
-	}
-	switch mount.Kind {
-	case "null-ro", "null-rw":
-		info, err := os.Stat(mount.Source)
-		if err != nil {
-			return fmt.Errorf("mount source %s: %w", mount.Source, err)
+func prepareTargets(mounts []plannedMount, links []plannedLink) error {
+	for _, link := range links {
+		if err := os.MkdirAll(filepath.Dir(link.Link), 0o755); err != nil {
+			return err
 		}
-		if info.IsDir() {
+		if err := os.Symlink(link.Target, link.Link); err != nil {
+			return fmt.Errorf("link %s: %w", link.Link, err)
+		}
+	}
+	for _, mount := range mounts {
+		parent := filepath.Dir(mount.Target)
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return err
+		}
+		switch mount.Kind {
+		case "null-ro", "null-rw":
+			info, err := os.Stat(mount.Source)
+			if err != nil {
+				return fmt.Errorf("mount source %s: %w", mount.Source, err)
+			}
+			if info.IsDir() {
+				if err := os.MkdirAll(mount.Target, 0o755); err != nil {
+					return err
+				}
+			} else {
+				file, err := os.OpenFile(mount.Target, os.O_CREATE|os.O_WRONLY, 0o644)
+				if err != nil {
+					return fmt.Errorf("mount target %s: %w", mount.Target, err)
+				}
+				_ = file.Close()
+			}
+		case "devfs", "procfs":
 			if err := os.MkdirAll(mount.Target, 0o755); err != nil {
 				return err
 			}
-		} else {
-			file, err := os.OpenFile(mount.Target, os.O_CREATE|os.O_WRONLY, 0o644)
-			if err != nil {
-				return fmt.Errorf("mount target %s: %w", mount.Target, err)
-			}
-			_ = file.Close()
+		default:
+			return fmt.Errorf("unknown mount kind %q", mount.Kind)
 		}
-		option := "ro"
-		if mount.Kind == "null-rw" {
-			option = "rw"
-		}
+	}
+	return nil
+}
+
+func applyMount(ctx context.Context, mount plannedMount) error {
+	option := "ro"
+	if mount.Kind == "null-rw" {
+		option = "rw"
+	}
+	switch mount.Kind {
+	case "null-ro", "null-rw":
 		return run(ctx, mountBin, "-t", "nullfs", "-o", option, mount.Source, mount.Target)
 	case "devfs":
-		if err := os.MkdirAll(mount.Target, 0o755); err != nil {
-			return err
-		}
 		return run(ctx, mountBin, "-t", "devfs", "devfs", mount.Target)
 	case "procfs":
-		if err := os.MkdirAll(mount.Target, 0o755); err != nil {
-			return err
-		}
 		return run(ctx, mountBin, "-t", "procfs", "procfs", mount.Target)
 	default:
 		return fmt.Errorf("unknown mount kind %q", mount.Kind)

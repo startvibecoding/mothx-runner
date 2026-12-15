@@ -75,7 +75,7 @@ mothx-runner/
   - P0：PolicyIR + 平台链/协商 + `ConfinedArgv` 接缝 + 执行器 + 最小任务级 scratch + 公开 SDK + CLI 骨架（`exec` / `doctor` / `selftest`）+ Linux（bwrap 极简 profile）与 macOS（写作用域 profile）。
   - P1：Shell 层、`doctor`、`enforcement`/降级结构化上报、强制 deny 集、提权编排、任务级延续性。
   - P2：Windows（确定性 SID 受限令牌 + 低完整性 + DACL + Job Object；PowerShell → busybox → cmd 链）。**已实现初始版本**：`windows-token` 后端 + shim 启动器 + registry + selftest 的 Windows 命令分支；低完整性默认保持 medium（Low 会阻断既有工作区写入），作为 gap 自报。Windows selftest 已实测通过 multi-root、deny-exec、Unicode/空格/大小写路径、父进程与孙进程 Job 收敛，并确认 hardlink-alias 已知缺口；PATH 完全继承 runner 父环境（该服务实测 PATH 为空，selftest 用绝对 System32 路径）。Windows 上安装 Go 1.26.1 并将源码放到 `D:\usr\mothx-runner\src` 后，`go test ./...` / `go vet ./...` / `go build ./...` 全部通过；`mask` 经 shim spec 实测，受保护文件读取返回 `READ_DENIED`。
-  - P3：Linux landlock 回退、OpenBSD unveil+pledge（已实现）、FreeBSD jail（root-only 写作用域已实现，deny 表达待补）、capsicum。
+  - P3：Linux landlock 回退、OpenBSD unveil+pledge（已实现并实测）、FreeBSD jail（root-only 写作用域已实现并实测，deny 表达待补）、capsicum。
   - P4：可选加固（seccomp + 两阶段自举）、违规归因、资源限制、PTY、审计日志。
   - P5（可选）：凭据掩码 opt-in（已实现）、`session`/`process` 作用域（已实现）、虚拟命令翻译（已实现）。
 - **每阶段验收**：适用子集的逃逸用例集 + `mothx-runner selftest`；并确认"没有引入第三条执行路径"。
@@ -131,7 +131,7 @@ mothx-runner/
 - **虚拟命令翻译走同一条执行路径**：`Task.VirtualRead/Write` 把结构化操作翻译成固定 `/bin/sh -c '/bin/cat "$1" > "$2"'`，路径用 argv 位置参数、数据经 scratch 文件；不拼 shell 文本。`virtualCommands` 默认关、进入任务策略身份；仅 POSIX / `scope=command`，Windows/session/RunOnce 拒绝，单次读上限 64MiB。CLI 用 `virtual` 对象并要求 `--task-id`，输出 `data`/`dataBase64`。
 - **OpenBSD backend 经 shim 施加 unveil+pledge**：基础 `/` 给 `rx`，可写根 `rwxc`，read-only `rx`，mask `""`，deny-exec `r`；实测后序更具体规则可加/减权限。pledge 的 `execpromises` 传真实 promise，shim 自身加 `error` promise 防止 Go runtime 线程被 pledge 杀进程；helper 缺失 fail-closed，自报 `partial` + `hardlink-alias`。
 - **shim 失败规则不能用裸前缀**：`applyShim` 不再追加 `mothx-runner/shim: ` 通配规则；策略拒绝 exec 时 shim 也打印同一前缀（`permission denied`），裸规则会把 deny-exec 误报成 `launcherFailed`。由后端给出具体失败前缀（unveil/pledge/setrlimit/resource 等）。
-- **FreeBSD jail 必须逐层 carve，不能整根 nullfs**：父 nullfs 挂载内再挂子 nullfs 会 `Resource deadlock avoided`。只挂与可写根无关的兄弟路径为 ro，沿包含可写根的祖先递归，可写根最后 rw；staging 目录放在 `/var/tmp` 且不能被可写根包含。root-only；只强制写作用域，`deny`/`deny-exec`/`hardlink-alias` gap 自报。
+- **FreeBSD jail 必须逐层 carve，且 jail root 要冻成只读 tmpfs**：父 nullfs 挂载内再挂子 nullfs 会 `Resource deadlock avoided`。只挂与可写根无关的兄弟路径为 ro，沿包含可写根的祖先递归，可写根最后 rw；jail root 先挂 tmpfs、创建完 mount target/符号链接后 `mount -u -o ro` 冻结，否则 carve 祖先目录可写（实测 `write-above-root` 与虚拟越界写会逃出）。staging 目录放在 `/var/tmp` 且不能被可写根包含。root-only；只强制写作用域，`deny`/`deny-exec`/`hardlink-alias` gap 自报；FreeBSD guest selftest 14/0/10。
 - **SDK 不得在公开签名里暴露 internal 类型**：`Options.Auditor` 用公开的 `runner.Auditor`，记录类型是 `runner.AuditRecord`（内部 `audit.Record` 的别名），并提供 `runner.AuditorFunc`；internal 适配只留在 `runner` 包内部。可运行示例在 `examples/sdk`。
 - **拒绝签名必须大小写无关**：zsh 把 errno 打印成小写 `operation not permitted`，bash 与 `cat` 打印 `Operation not permitted`。签名匹配忽略大小写，否则 macOS 默认 shell（zsh）下的 `Denied` 永远为 false（实测）。
 - **Seatbelt 启动器失败规则不能只写 `sandbox-exec: `**：policy 拒绝 `execvp` 时输出 `sandbox-exec: execvp() of '…' failed: Operation not permitted`，与启动器自身错误同前缀。只匹配 profile 解析/应用错误（`syntax error`、`illegal argument`、`unbound variable`、`invalid `、`sandbox_apply:`），否则 `deny-exec` 会被误报为 `launcherFailed`（实测）。
