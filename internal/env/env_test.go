@@ -1,6 +1,7 @@
 package env
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -12,6 +13,24 @@ func toMap(entries []string) map[string]string {
 		out[key] = value
 	}
 	return out
+}
+
+func TestTaskCacheDefaults(t *testing.T) {
+	root := t.TempDir()
+	defaults := map[string]string{}
+	SetCacheDefaults(defaults, root)
+	parent := []string{"HOME=user-home", "XDG_CACHE_HOME=host-cache", "GOCACHE=host-go", "NPM_CONFIG_CACHE=host-npm", "CARGO_HOME=rust-tools"}
+	for _, platform := range []string{"linux", "darwin", "windows"} {
+		got := toMap(Build(ModeInherit, platform, parent, nil, defaults, map[string]string{"GOCACHE": "task-go"}, map[string]string{"GOCACHE": "request-go"}))
+		if got["HOME"] != "user-home" || got["CARGO_HOME"] != "rust-tools" || got["XDG_CACHE_HOME"] != root || got["GOCACHE"] != "request-go" || got["NPM_CONFIG_CACHE"] != "" {
+			t.Fatalf("%s: incorrect environment: %v", platform, got)
+		}
+		for _, key := range []string{"npm_config_cache", "PIP_CACHE_DIR", "UV_CACHE_DIR", "CCACHE_DIR", "ZIG_GLOBAL_CACHE_DIR"} {
+			if filepath.Dir(got[key]) != root {
+				t.Errorf("%s: %s = %q", platform, key, got[key])
+			}
+		}
+	}
 }
 
 func TestBuildCleanKeepsNecessaryAndInjectsGuards(t *testing.T) {

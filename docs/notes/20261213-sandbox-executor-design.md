@@ -42,6 +42,8 @@
 - v2.35 修订（BSD guest 全量 Go 测试）：在 FreeBSD 14.5 与 OpenBSD 7.9 guest 内安装 Go 1.26.1 并跑完整 `go test ./...`（含 vendor 的 x/sys），均通过；期间修复：①FreeBSD `jexec` 进入 jail 后 cwd 变为 `/`，`Confine.Request` 新增 `Dir`，freebsd-jail 用固定 `/bin/sh -c 'cd "$1" || exit 125; shift; exec "$@"'`（目录作为位置参数）恢复任务工作目录；②virtual 的凭据掩码用例改用目录掩码，与 FreeBSD mask 文件 fail-closed 语义一致；③OpenBSD 的 `/var/tmp` 是指向 `/tmp` 的符号链接，测试 workspace 与 selftestBaseDir 跳过符号链接候选并对兜底路径做 canonical 化；④OpenBSD 单元测试的 newTestRunner 自动构建 shim helper（openbsd-unveil 必须经 helper 施加）。FreeBSD selftest 17/0/7、OpenBSD selftest 17/0/7 复测通过
 - v2.36 修订（NetBSD / DragonFly 全量测试）：NetBSD 10.2 arm64 与 DragonFly 6.4.2 x86_64 guest 内同样安装 Go 1.26.1 跑完整 `go test ./...`，均通过（DragonFly 测试进程设 `SHELL=/bin/sh`，因为单元测试命令按 POSIX 方言编写；产品 selftest 仍按默认 `/bin/csh` 方言运行）。修复测试可移植性：①strict-mode 在 netbsd/dragonfly 这种只有 none 的系统上遇到 `fail mode require` 改为 skip；②virtual 的凭据掩码用例在后端 gaps 含 `deny` 时 skip，不再在 landlock/none 上误报；③新增 gapsContain 辅助避免与 Linux 测试的 hasGap 冲突。NetBSD/DragonFly selftest 11/0/13 不变
 
+- v2.37 修订（构建缓存）：落实 第 5.5 节 的任务级缓存。实际使用隔离后端时，按工具约定把通用 XDG、Go 编译、Node 包管理器、Python 包管理器和原生编译器缓存指向任务的私有缓存目录。任务和单次请求可显式覆盖环境变量，凭据掩码最后生效。宿主缓存不自动进入可写集；不替换 HOME、工具链安装目录或兼有配置与凭据的目录。请求级工作目录只作用于本次命令，不改变任务 cwd。
+
 ## v2 变更摘要
 
 | 变更 | 依据（调研报告章节） |

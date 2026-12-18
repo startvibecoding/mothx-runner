@@ -598,6 +598,7 @@ func (r *Runner) prepare(ctx context.Context, handle *task.Task, req Request, ov
 		dir = canonical
 	}
 	p.dir = dir
+	ir.TaskCwd = dir
 
 	p.requestCommand = req.Command
 	p.requestArgv = append([]string{}, req.Argv...)
@@ -656,6 +657,9 @@ func (r *Runner) prepare(ctx context.Context, handle *task.Task, req Request, ov
 		return nil, err
 	}
 	envOverlay := map[string]string{"TMPDIR": tmpPath, "TEMP": tmpPath, "TMP": tmpPath}
+	if selection.Backend.Name() != "none" && len(ir.CacheDirs) > 0 {
+		env.SetCacheDefaults(envOverlay, ir.CacheDirs[0])
+	}
 
 	p.env = env.Build(env.Mode(ir.EnvMode), r.opts.GOOS, r.opts.ParentEnv, ir.EnvAllow, envOverlay, ir.Env, req.Env)
 	if len(ir.CredentialMaskEnv) > 0 {

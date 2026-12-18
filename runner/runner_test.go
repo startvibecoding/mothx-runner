@@ -162,6 +162,52 @@ func TestStrictModeKeepsRootsReadOnly(t *testing.T) {
 	}
 }
 
+func TestTaskBuildCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX command checks")
+	}
+	engine := newTestRunner(t)
+	root := t.TempDir()
+	subdir := filepath.Join(root, "src")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []Mode{ModeStrict, ModeStandard} {
+		t.Run(string(mode), func(t *testing.T) {
+			policy := Policy{WorkspaceRoots: []string{root}, Mode: mode, CredentialMaskEnv: []string{"UV_CACHE_DIR"}}
+			task, err := engine.Task("cache-"+string(mode), policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := task.Run(t.Context(), Request{WorkDir: subdir, Argv: []string{"/bin/sh", "-c", `set -eu
+test "$(basename "$PWD")" = src
+test -z "${UV_CACHE_DIR:-}"
+for directory in "$XDG_CACHE_HOME" "$GOCACHE" "$npm_config_cache" "$PIP_CACHE_DIR" "$CCACHE_DIR"; do
+  mkdir -p "$directory" && echo built > "$directory/probe"
+done
+printf %s "$XDG_CACHE_HOME"`}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireSandbox(t, first)
+			cache := string(first.Stdout)
+			if first.ExitCode != 0 || !strings.HasPrefix(cache, filepath.Dir(task.Scratch())+string(filepath.Separator)) {
+				t.Fatalf("cache=%q exit=%d stderr=%s", cache, first.ExitCode, first.Stderr)
+			}
+			second, err := task.Run(t.Context(), Request{Argv: []string{"/bin/sh", "-c", `test -d src && cat "$GOCACHE/probe"`}})
+			if err != nil || string(second.Stdout) != "built\n" {
+				t.Fatalf("cache reuse or working directory: %v %+v", err, second)
+			}
+			if err := task.Close(true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(cache); !os.IsNotExist(err) {
+				t.Fatal("task cache survived deletion")
+			}
+		})
+	}
+}
+
 func TestTaskKeepsScratchCwdAndEnvAcrossCommands(t *testing.T) {
 	r := newTestRunner(t)
 	root := t.TempDir()

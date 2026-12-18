@@ -1,5 +1,7 @@
 # mothx-runner Go SDK example
 
+With an enforcing backend, commands in the same task share a writable private cache until the task is deleted. The runner sets `XDG_CACHE_HOME` plus tool-specific cache locations for Go builds, npm, Yarn, Corepack, Bun, pip, uv, Poetry, ccache, sccache, Clang, Zig and NuGet HTTP. It does not grant writes to the host cache, replace `HOME`, or move toolchain and dependency stores such as `GOMODCACHE` and `CARGO_HOME`. Task and request environment values override the defaults; masked variables are still removed. Use `Task.Close(true)` after waiting for jobs to reclaim task state. `RunOnce` uses a fresh cache for each call.
+
 Run the example from the repository root:
 
 ```sh

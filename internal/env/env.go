@@ -7,6 +7,7 @@
 package env
 
 import (
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -47,6 +48,28 @@ var nonInteractive = map[string]string{
 	"SUDO_ASKPASS":        "true",
 	"PAGER":               "cat",
 	"DEBIAN_FRONTEND":     "noninteractive",
+}
+
+func SetCacheDefaults(overlay map[string]string, root string) {
+	overlay["XDG_CACHE_HOME"] = root
+	for key, directory := range map[string]string{
+		"GOCACHE":                 "go-build",
+		"GOLANGCI_LINT_CACHE":     "golangci-lint",
+		"npm_config_cache":        "npm",
+		"YARN_CACHE_FOLDER":       "yarn",
+		"COREPACK_HOME":           "corepack",
+		"BUN_INSTALL_CACHE_DIR":   "bun",
+		"PIP_CACHE_DIR":           "pip",
+		"UV_CACHE_DIR":            "uv",
+		"POETRY_CACHE_DIR":        "pypoetry",
+		"CCACHE_DIR":              "ccache",
+		"SCCACHE_DIR":             "sccache",
+		"CLANG_MODULE_CACHE_PATH": "clang",
+		"ZIG_GLOBAL_CACHE_DIR":    "zig",
+		"NUGET_HTTP_CACHE_PATH":   "nuget-http",
+	} {
+		overlay[key] = filepath.Join(root, directory)
+	}
 }
 
 // Build assembles the child environment.
@@ -108,6 +131,14 @@ func Build(mode Mode, goos string, parent []string, allow []string, overlays ...
 
 	for _, overlay := range overlays {
 		for key, value := range overlay {
+			if goos == "windows" || strings.EqualFold(key, "npm_config_cache") {
+				for existing := range out {
+					if existing != key && strings.EqualFold(existing, key) {
+						delete(out, existing)
+						keys = removeKey(keys, existing)
+					}
+				}
+			}
 			if _, exists := out[key]; !exists {
 				keys = append(keys, key)
 			}

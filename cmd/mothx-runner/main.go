@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -682,5 +683,8 @@ func writeSelftestText(w io.Writer, report *runner.SelftestReport) {
 }
 
 func versionString() string {
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return "mothx-runner " + info.Main.Version
+	}
 	return "mothx-runner (development build)"
 }
