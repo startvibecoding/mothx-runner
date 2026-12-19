@@ -37,6 +37,7 @@ type ExecServerOptions struct {
 	RunID     string
 	Workspace string
 	Mode      Mode
+	Readiness *ExecReadiness `json:"-"`
 	binding   *execBinding
 	digest    string
 	resident  *execResidentPolicy
@@ -44,24 +45,26 @@ type ExecServerOptions struct {
 }
 
 type execRequest struct {
-	Version   int    `json:"version"`
-	ID        string `json:"id"`
-	Op        string `json:"op"`
-	RunID     string `json:"runId"`
-	Instance  string `json:"instance,omitempty"`
-	Binding   string `json:"binding,omitempty"`
-	CallID    string `json:"callId,omitempty"`
-	Handle    string `json:"handle,omitempty"`
-	Command   string `json:"command,omitempty"`
-	WorkDir   string `json:"workDir,omitempty"`
-	TimeoutMS int    `json:"timeoutMs,omitempty"`
-	Stdin     bool   `json:"stdin,omitempty"`
-	PTY       bool   `json:"pty,omitempty"`
-	Stream    string `json:"stream,omitempty"`
-	Cursor    int64  `json:"cursor,omitempty"`
-	Index     int64  `json:"inputIndex,omitempty"`
-	Text      string `json:"text,omitempty"`
-	EOF       bool   `json:"eof,omitempty"`
+	Version      int    `json:"version"`
+	ID           string `json:"id"`
+	Op           string `json:"op"`
+	RunID        string `json:"runId"`
+	Instance     string `json:"instance,omitempty"`
+	Binding      string `json:"binding,omitempty"`
+	CallID       string `json:"callId,omitempty"`
+	HostIdentity string `json:"hostIdentity,omitempty"`
+	Service      string `json:"service,omitempty"`
+	Handle       string `json:"handle,omitempty"`
+	Command      string `json:"command,omitempty"`
+	WorkDir      string `json:"workDir,omitempty"`
+	TimeoutMS    int    `json:"timeoutMs,omitempty"`
+	Stdin        bool   `json:"stdin,omitempty"`
+	PTY          bool   `json:"pty,omitempty"`
+	Stream       string `json:"stream,omitempty"`
+	Cursor       int64  `json:"cursor,omitempty"`
+	Index        int64  `json:"inputIndex,omitempty"`
+	Text         string `json:"text,omitempty"`
+	EOF          bool   `json:"eof,omitempty"`
 }
 
 type execResponse struct {
@@ -77,15 +80,16 @@ type execRecord struct {
 }
 
 type execServer struct {
-	opts     ExecServerOptions
-	root     os.FileInfo
-	task     *Task
-	backend  string
-	instance string
-	ready    bool
-	jobs     map[string]*hostedJob
-	records  map[string]execRecord
-	calls    map[string]string
+	opts           ExecServerOptions
+	root           os.FileInfo
+	task           *Task
+	backend        string
+	instance       string
+	ready          bool
+	queriesStopped bool
+	jobs           map[string]*hostedJob
+	records        map[string]execRecord
+	calls          map[string]string
 }
 
 func (engine *Runner) ServeExec(ctx context.Context, opts ExecServerOptions, input io.ReadCloser, output io.Writer) (err error) {
@@ -95,6 +99,8 @@ func (engine *Runner) ServeExec(ctx context.Context, opts ExecServerOptions, inp
 		return err
 	}
 	run, cancel := context.WithCancel(ctx)
+	queries, cancelQueries := context.WithCancel(run)
+	defer cancelQueries()
 	defer func() {
 		cancel()
 		err = errors.Join(err, server.close())
@@ -109,6 +115,9 @@ func (engine *Runner) ServeExec(ctx context.Context, opts ExecServerOptions, inp
 		reader := bufio.NewReaderSize(input, execFrameLimit)
 		for {
 			frame, readErr := reader.ReadSlice('\n')
+			if readErr != nil {
+				cancelQueries()
+			}
 			if readErr == io.EOF && len(frame) != 0 {
 				readErr = io.ErrUnexpectedEOF
 			}
@@ -139,7 +148,11 @@ func (engine *Runner) ServeExec(ctx context.Context, opts ExecServerOptions, inp
 		if run.Err() != nil {
 			return run.Err()
 		}
-		response := server.respond(run, frame.request, frame.valid)
+		requestCtx := run
+		if frame.request.Op == readinessOp {
+			requestCtx = queries
+		}
+		response := server.respond(requestCtx, frame.request, frame.valid)
 		if err := sendExecResponse(run, output, response); err != nil {
 			return fmt.Errorf("exec-server response: %w", err)
 		}
@@ -224,6 +237,13 @@ func (engine *Runner) newExecServer(ctx context.Context, opts ExecServerOptions)
 	if opts.ssh != nil && (selection.Backend.Name() != "bwrap" || !opts.ssh.valid(info)) {
 		return nil, errors.New("SSH workspace or backend unavailable")
 	}
+	if opts.Readiness != nil {
+		profile := *opts.Readiness
+		if !profile.valid(opts, selection.Backend.Name()) {
+			return nil, errors.New("invalid exec-server readiness profile")
+		}
+		opts.Readiness = &profile
+	}
 	instance, err := randomID("server")
 	if err != nil {
 		return nil, err
@@ -261,6 +281,8 @@ func decodeExecRequest(frame []byte) (execRequest, bool) {
 		allowed = " version id op runId "
 	case "start":
 		allowed += "callId command workDir timeoutMs stdin pty "
+	case readinessOp:
+		allowed += "callId hostIdentity service "
 	case "read":
 		allowed += "handle stream cursor "
 	case "write":
@@ -314,6 +336,9 @@ func (server *execServer) dispatch(ctx context.Context, request execRequest) (an
 		if server.opts.resident != nil {
 			hello["resident"] = true
 		}
+		if profile := server.opts.Readiness; profile != nil && !server.queriesStopped {
+			hello["services"] = profile.capabilities()
+		}
 		if profile := server.opts.ssh; profile != nil {
 			hello["target"], hello["sshTarget"] = "ssh", profile.target
 			hello["binding"], hello["stdinPipe"] = server.opts.digest, false
@@ -326,7 +351,7 @@ func (server *execServer) dispatch(ctx context.Context, request execRequest) (an
 	if request.Binding != server.opts.digest {
 		return nil, "wrong_binding"
 	}
-	if request.Op != "start" && request.Op != "write" {
+	if request.Op != "start" && request.Op != "write" && request.Op != readinessOp {
 		return server.control(request)
 	}
 	if task.ValidateID(request.CallID) != nil {
@@ -350,10 +375,13 @@ func (server *execServer) dispatch(ctx context.Context, request execRequest) (an
 		return nil, "record_limit"
 	}
 	var response execResponse
-	if request.Op == "start" {
+	switch request.Op {
+	case "start":
 		response.Result, response.Error = server.start(ctx, request)
-	} else {
+	case "write":
 		response.Result, response.Error = server.write(ctx, request)
+	case readinessOp:
+		response.Result, response.Error = server.checkReadiness(ctx, request)
 	}
 	server.records[request.ID] = execRecord{digest, response}
 	server.calls[request.CallID] = request.ID
