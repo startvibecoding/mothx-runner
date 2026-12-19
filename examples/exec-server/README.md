@@ -39,9 +39,11 @@ The Run and workspace must match startup flags. Only standard mode is accepted. 
 
 Verify `hello.result.binding` equals the lowercase SHA-256 hex digest of the exact startup bytes **excluding** LF. Send it as `binding` on every subsequent request, including reads and cancellation. Mismatches return `wrong_binding`. This is a consistency check on a private connection, not authentication. Never retry an unbound connection if negotiation fails. Without `--bound` the original protocol remains unchanged.
 
-## Readiness checks (experimental SDK only)
+## Readiness checks (experimental)
 
-Only a trusted Go host calling `ServeBoundExec` on local, on-demand Linux bwrap in standard mode can set `ExecServerOptions.Readiness`. Set `ExecReadiness.HostIdentity` to a pre-agreed 64-character lowercase hex digest and provide a fixed `Docker` or `Podman` callback for each allowed service. Callbacks must honor context cancellation, including a three-second deadline. CLI, SSH, resident, and default SDK sessions do not advertise checks.
+A trusted Go host calling `ServeBoundExec` on local, on-demand Linux bwrap in standard mode can set `ExecServerOptions.Readiness`. Set `ExecReadiness.HostIdentity` to a pre-agreed 64-character lowercase hex digest and provide a fixed `Docker` or `Podman` callback for each allowed service. Callbacks must honor context cancellation, including a three-second deadline. Ordinary CLI, SSH, resident, and default SDK sessions do not advertise checks.
+
+For a dedicated local CLI connection use `exec-server --bound --managed-readiness` with the usual workspace, state directory and run ID. Only this opt-in reads the managed v2 file next to the trusted executable (real executable path plus `.readiness.json`). The parent must independently load that file with `LoadManagedExecReadiness` and check the identity before sending an approved request. Use an empty `parentEnv` array, no environment allowlist or overrides, and no PTY. The connection accepts hello and one check, not jobs. The flag does not accept an endpoint. Restrict access to the trusted executable and private pipes; this protocol does not authenticate local callers.
 
 Linux hosts can create a fixed probe with `runner.NewUnixReadinessProbe(path, peerUID)`. Use a trusted, canonical absolute socket path outside the workspace, with protected parent directories. Registration checks metadata without connecting. For one service, use `probe.Identity()` as the pinned target digest and `probe.Check` as its callback. For multiple services bind each name and digest into the agreed identity. Never learn the expected identity from `hello`. Socket replacement requires fresh negotiation and approval. UID checks alone cannot distinguish processes running as the same user.
 
@@ -64,6 +66,20 @@ The service manager must write a private, single-link regular file (0600, at mos
 Use canonical absolute paths. The file, socket and their ancestors must belong to root or the host user. Directories must not allow group or other writes; root-owned sticky shared ancestors are allowed only above the immediate parent. Keep the socket outside every writable workspace. The host must see the peer's PID namespace and Linux procfs.
 
 Revoke the file before stopping or reloading the service. Publish a fresh file atomically after startup with the listener PID, UID and a new random 32-byte instance ID encoded as lowercase hex. The binding also covers boot ID, process start time, workspace, file and socket identities. Changes require fresh negotiation and approval. A supervisor retaining a listener across worker restarts must rotate the instance explicitly; do not enable this integration without that guarantee. A changed or missing managed target fails closed, even if the raw probe would report `unreachable`.
+
+### Managed publication (Linux SDK, v0.0.5)
+
+Use `runner.LoadManagedExecReadiness(configPath, workspace)` for both the trusted parent and the bound child. This entry point rejects manual v1 files. A managed publication pins the workspace, socket and process identities at publication time. Another workspace, a recreated listener or a new service process cannot adopt an existing publication. Revoke and republish after any of these changes.
+
+The supervisor owns the lifecycle; an agent or command must not manage its own permission. After starting a listener, call `runner.PublishExecReadiness(path, workspace, services)` with `runner.ReadinessServices` containing a `*runner.ReadinessService` for Docker, Podman, or both. Set `Socket`, `UID` and `PID` to the expected listener values. Publication does not ping a service. The SDK validates the staged file, creates a fresh random instance per service, and atomically installs it only if the destination is absent.
+
+Keep the returned `*runner.ReadinessPublication`. Call `Revoke()` **before** a stop, restart or in-process reload, even when keeping the listening socket. Stop the rotation if revocation fails. After successful revocation, restart the service, publish again and require the parent to obtain a fresh identity and a new approval. A successfully revoked handle can safely be closed again and cannot remove a later publication.
+
+All participating publishers must respect the same directory lock. Treat any publish error (including a non-nil handle with a directory sync error) as an unconfirmed rollout, not permission to serve. Keep the publication handle reachable for the entire service lifetime and do not pass its file descriptor to children. This helper requires local filesystem support for directory locks, directory sync, Linux OFD locks and `renameat2(RENAME_NOREPLACE)`.
+
+Managed publication now writes **v2**. The publisher holds a one-byte OFD write lock on the configuration only after the file and parent directory have synced. Every reader checks the lock; an inactive file alone cannot authorize a query. `Revoke` drops the lock before attempting removal. A crash releases the lock when the last reference to its open file description closes. These checks assume a trusted host and protected files, not hostile processes sharing the publisher's UID. v0.0.4 readers reject v2. Upgrade both trusted readers before switching the publisher. Manual v1 files retain their old semantics without crash protection; never retry a v2 failure as v1.
+
+After a crash, stop automatic rotation and independently confirm the old publisher is gone. Call `runner.InspectStaleReadiness(path, workspace)` on the expected target. It returns a cleanup handle only for a well-formed, private, unlocked v2 file. Explicitly call its `Revoke()` to recheck identity and remove that specific publication. Never remove an unknown file, bypass a failed check, or reuse a previous approval. If directory sync fails, inspect the actual state before proceeding; an error does not mean the directory entry was unchanged.
 
 ## Line-oriented PTY (bound local only)
 

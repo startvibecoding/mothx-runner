@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -11,6 +12,55 @@ import (
 )
 
 var readinessIdentity = strings.Repeat("a", 64)
+
+func TestManagedReadinessCLI(test *testing.T) {
+	base := []string{"--managed-readiness", "--workspace", test.TempDir(), "--run-id", "run"}
+	for _, sample := range []struct {
+		extra []string
+		want  int
+	}{
+		{nil, 2},
+		{[]string{"--bound", "--resident"}, 2},
+		{[]string{"--bound", "--ssh-target", "builder"}, 2},
+		{[]string{"--bound", "--managed-readiness=/tmp/target"}, 2},
+		{[]string{"--bound"}, 125},
+	} {
+		if code := RunExecServerCLI(test.Context(), append(base, sample.extra...), strings.NewReader(""), io.Discard, io.Discard); code != sample.want {
+			test.Fatalf("%v: got %d, want %d", sample.extra, code, sample.want)
+		}
+	}
+}
+
+func TestManagedReadinessOnly(test *testing.T) {
+	probes := 0
+	server := readinessServer(test, func(context.Context) (ReadinessStatus, error) {
+		probes++
+		return ServiceReady, nil
+	})
+	server.opts.readinessOnly = true
+	server.records = make(map[string]execRecord)
+	server.calls = make(map[string]string)
+	request := execRequest{Version: execVersion, Op: "hello", ID: "first", CallID: "call", HostIdentity: readinessIdentity, Service: "podman"}
+	if _, code := server.dispatch(test.Context(), request); code != "" {
+		test.Fatal(code)
+	}
+	for _, op := range []string{"start", "write", "status", "release", "cancel"} {
+		request.Op = op
+		if _, code := server.dispatch(test.Context(), request); code != "invalid_request" {
+			test.Fatalf("%s: %s", op, code)
+		}
+	}
+	request.Op = readinessOp
+	for range 2 {
+		if _, code := server.dispatch(test.Context(), request); code != "" || probes != 1 {
+			test.Fatalf("first request: %s (%d probes)", code, probes)
+		}
+	}
+	request.ID, request.CallID = "second", "other"
+	if _, code := server.dispatch(test.Context(), request); code != "readiness_unavailable" || probes != 1 {
+		test.Fatalf("second request: %s (%d probes)", code, probes)
+	}
+}
 
 func TestExecReadinessProfile(test *testing.T) {
 	opts := ExecServerOptions{binding: &execBinding{}, digest: "bound", Mode: ModeStandard}

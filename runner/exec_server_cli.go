@@ -19,6 +19,7 @@ func RunExecServerCLI(parent context.Context, args []string, stdin io.Reader, st
 	mode := flags.String("mode", "standard", "standard or strict")
 	stateDir := flags.String("state-dir", "", "private task state directory")
 	bound := flags.Bool("bound", false, "require a fixed startup binding before hello (standard only)")
+	managed := flags.Bool("managed-readiness", false, "serve only a managed readiness check (Linux, local --bound only)")
 	resident := flags.Bool("resident", false, "serve independent channels on a private Linux control socket or SSH subsystem")
 	sshTarget := flags.String("ssh-target", "", "fixed target for the SSH subsystem")
 	if err := flags.Parse(args); err != nil {
@@ -28,7 +29,7 @@ func RunExecServerCLI(parent context.Context, args []string, stdin io.Reader, st
 		return 2
 	}
 	if flags.NArg() != 0 || *workspace == "" || (*mode != "standard" && *mode != "strict") || *bound && *mode != "standard" ||
-		!*resident && *sshTarget == "" && *runID == "" ||
+		*managed && !*bound || !*resident && *sshTarget == "" && *runID == "" ||
 		(*resident || *sshTarget != "") && (*runID != "" || *mode != "standard" || *bound) ||
 		*resident && *sshTarget == "" && *stateDir == "" || *sshTarget != "" && *stateDir != "" {
 		flags.Usage()
@@ -54,7 +55,13 @@ func RunExecServerCLI(parent context.Context, args []string, stdin io.Reader, st
 		control, _ := stdin.(*os.File)
 		err = ServeResidentExec(ctx, *stateDir, *workspace, control)
 	} else if *bound {
-		err = ServeBoundExec(ctx, *stateDir, opts, input, stdout)
+		if *managed {
+			opts.readinessOnly = true
+			opts.Readiness, err = installedReadiness(opts.Workspace)
+		}
+		if err == nil {
+			err = ServeBoundExec(ctx, *stateDir, opts, input, stdout)
+		}
 	} else {
 		var engine *Runner
 		engine, err = New(Options{StateDir: *stateDir})

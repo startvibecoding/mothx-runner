@@ -136,6 +136,10 @@ func serveBoundExec(ctx context.Context, stateDir string, opts ExecServerOptions
 		_ = input.Close()
 		return err
 	}
+	if opts.readinessOnly && (opts.Readiness == nil || binding.PTY || len(binding.ParentEnv)+len(binding.Env)+len(binding.EnvAllow) != 0) {
+		_ = input.Close()
+		return errors.New("invalid managed readiness binding")
+	}
 	if opts.resident != nil && !opts.resident.accept(binding) {
 		_ = input.Close()
 		return errors.New("resident exec-server policy changed")

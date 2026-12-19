@@ -34,14 +34,15 @@ const (
 )
 
 type ExecServerOptions struct {
-	RunID     string
-	Workspace string
-	Mode      Mode
-	Readiness *ExecReadiness `json:"-"`
-	binding   *execBinding
-	digest    string
-	resident  *execResidentPolicy
-	ssh       *sshProfile
+	RunID         string
+	Workspace     string
+	Mode          Mode
+	Readiness     *ExecReadiness `json:"-"`
+	readinessOnly bool
+	binding       *execBinding
+	digest        string
+	resident      *execResidentPolicy
+	ssh           *sshProfile
 }
 
 type execRequest struct {
@@ -351,6 +352,9 @@ func (server *execServer) dispatch(ctx context.Context, request execRequest) (an
 	if request.Binding != server.opts.digest {
 		return nil, "wrong_binding"
 	}
+	if server.opts.readinessOnly && request.Op != readinessOp {
+		return nil, "invalid_request"
+	}
 	if request.Op != "start" && request.Op != "write" && request.Op != readinessOp {
 		return server.control(request)
 	}
@@ -382,6 +386,9 @@ func (server *execServer) dispatch(ctx context.Context, request execRequest) (an
 		response.Result, response.Error = server.write(ctx, request)
 	case readinessOp:
 		response.Result, response.Error = server.checkReadiness(ctx, request)
+		if server.opts.readinessOnly {
+			server.queriesStopped = true
+		}
 	}
 	server.records[request.ID] = execRecord{digest, response}
 	server.calls[request.CallID] = request.ID
