@@ -1,5 +1,9 @@
 # mothx-runner Go SDK example
 
+For a trusted parent hosting jobs over a private Linux stdio connection or reusing a session-resident Runner across isolated connections, see [exec-server v1](../exec-server/README.md). Both use the same SDK and neither starts a shared shell.
+
+`runner.SDKJobCapabilities()` and `doctor --json` (`sdkJobs`) describe the embedded SDK, not a remote service or an interactive CLI. For `command` and `process` scopes, supply `Request.Stdin`, `Stdout` and `Stderr` at launch, then use `Task.Start` and the returned Job's `Wait` or `Kill`. No PTY is allocated. The persistent `session` shell uses synchronous `Task.Run`. Check backend availability separately and use the actual result for enforcement, gaps and process-tree containment.
+
 With an enforcing backend, commands in the same task share a writable private cache until the task is deleted. The runner sets `XDG_CACHE_HOME` plus tool-specific cache locations for Go builds, npm, Yarn, Corepack, Bun, pip, uv, Poetry, ccache, sccache, Clang, Zig and NuGet HTTP. It does not grant writes to the host cache, replace `HOME`, or move toolchain and dependency stores such as `GOMODCACHE` and `CARGO_HOME`. Task and request environment values override the defaults; masked variables are still removed. Use `Task.Close(true)` after waiting for jobs to reclaim task state. `RunOnce` uses a fresh cache for each call.
 
 Run the example from the repository root:

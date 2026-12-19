@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -318,8 +319,16 @@ func (t *Task) run(ctx context.Context, req Request, override *Mode) (*Result, e
 }
 
 func (t *Task) start(ctx context.Context, req Request, override *Mode) (*Job, error) {
-	if t.handle.Scope() == model.ScopeSession {
+	return t.startWithTerminal(ctx, req, override, nil)
+}
+
+func (t *Task) startWithTerminal(ctx context.Context, req Request, override *Mode, terminal *exec.Terminal) (*Job, error) {
+	scope := t.handle.Scope()
+	if scope == model.ScopeSession {
 		return nil, errors.New("session scope does not support background or escalated commands; use scope=command for those")
+	}
+	if scope != "" && !slices.Contains(SDKJobCapabilities().Scopes, scope) {
+		return nil, fmt.Errorf("unsupported job scope %q", scope)
 	}
 	// A command whose escalation was rejected stays denied: re-running it
 	// without a grant is refused instead of quietly succeeding another way.
@@ -356,6 +365,7 @@ func (t *Task) start(ctx context.Context, req Request, override *Mode) (*Job, er
 		Env:         prepared.env,
 		Dir:         prepared.dir,
 		Stdin:       req.Stdin,
+		Terminal:    terminal,
 		Stdout:      req.Stdout,
 		Stderr:      req.Stderr,
 		MaxOutput:   t.runner.opts.MaxOutput,

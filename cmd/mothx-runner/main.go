@@ -53,6 +53,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "exec":
 		return cmdExec(args[1:], stdin, stdout, stderr)
+	case "exec-server":
+		return runner.RunExecServerCLI(context.Background(), args[1:], stdin, stdout, stderr)
 	case "doctor":
 		return cmdDoctor(args[1:], stdout, stderr)
 	case "selftest":
@@ -76,6 +78,9 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `mothx-runner confines a command to a declared blast radius and runs it.
 
 Usage:
+  mothx-runner exec-server --workspace ABS --run-id ID [--mode standard|strict] [--state-dir DIR] [--bound]
+  mothx-runner exec-server --resident --workspace ABS --state-dir DIR (Linux, private control socket on stdin)
+  mothx-runner exec-server [--resident] --ssh-target USER@HOST --workspace ABS (Linux, fixed SSH subsystem)
   mothx-runner exec      --request <file|-> [--task-id ID] [--reset] [--format json|text] [--audit FILE]
   mothx-runner doctor    [--format json|text] [--helper PATH] [--sweep 72h]
   mothx-runner selftest  [--format json|text] [--helper PATH]
@@ -633,6 +638,9 @@ func writeResultText(w io.Writer, result *runner.Result) {
 func writeDoctorText(w io.Writer, report *runner.DoctorReport) {
 	fmt.Fprintf(w, "goos:      %s\n", report.GOOS)
 	fmt.Fprintf(w, "state dir: %s\n\n", report.StateDir)
+	jobs := report.SDKJobs
+	fmt.Fprintf(w, "SDK jobs: scopes=%v stdin-pipe=%v stream-output=%v separate-stderr=%v wait=%v cancel=%v pty=%v\n\n",
+		jobs.Scopes, jobs.StdinPipe, jobs.StreamOutput, jobs.SeparateStderr, jobs.Wait, jobs.Cancel, jobs.PTY)
 
 	fmt.Fprintln(w, "backends:")
 	for _, backend := range report.Backends {

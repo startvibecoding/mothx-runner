@@ -6,6 +6,37 @@ import (
 	"testing"
 )
 
+func TestOutputPage(t *testing.T) {
+	buffer := newLimitedBuffer(10)
+	_, _ = buffer.Write([]byte("01234567"))
+	page, err := buffer.page(3, 6)
+	if err != nil || string(page.Data) != "34567" || page.Next != 8 || page.More || page.Dropped != 0 {
+		t.Fatalf("initial page: %+v %v", page, err)
+	}
+	_, _ = buffer.Write([]byte("89abc"))
+	_, _ = buffer.Write([]byte("de"))
+	if string(page.Data) != "34567" {
+		t.Fatal("a prior page changed")
+	}
+	for _, test := range []struct {
+		cursor, next, dropped int64
+		data                  string
+	}{
+		{0, 4, 0, "0123"}, {4, 5, 0, "4"}, {5, 14, 5, "abcd"},
+		{8, 14, 2, "abcd"}, {12, 15, 0, "cde"}, {15, 15, 0, ""},
+	} {
+		got, err := buffer.page(test.cursor, 4)
+		if err != nil || string(got.Data) != test.data || got.Next != test.next || got.Dropped != test.dropped || got.More != (test.next < 15) {
+			t.Errorf("page %+v: %+v %v", test, got, err)
+		}
+	}
+	for _, cursor := range []int64{-1, 16} {
+		if _, err := buffer.page(cursor, 1); err == nil {
+			t.Fatalf("accepted cursor %d", cursor)
+		}
+	}
+}
+
 func TestLimitedBufferKeepsSmallOutput(t *testing.T) {
 	b := newLimitedBuffer(64)
 	if _, err := b.Write([]byte("hello")); err != nil {

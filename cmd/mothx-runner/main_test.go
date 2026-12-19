@@ -9,6 +9,55 @@ import (
 	"github.com/startvibecoding/mothx-runner/runner"
 )
 
+func TestExecServerUsage(t *testing.T) {
+	for _, args := range [][]string{
+		{"exec-server"}, {"exec-server", "--workspace", t.TempDir()},
+		{"exec-server", "--workspace", t.TempDir(), "--ssh-target", "build@lab", "--bound"},
+		{"exec-server", "--workspace", t.TempDir(), "--ssh-target", "build@lab", "--run-id", "other"},
+		{"exec-server", "--workspace", t.TempDir(), "--ssh-target", "build@lab", "--state-dir", t.TempDir()},
+		{"exec-server", "--resident", "--workspace", t.TempDir(), "--ssh-target", "build@lab", "--state-dir", t.TempDir()},
+		{"exec-server", "--resident", "--workspace", t.TempDir(), "--ssh-target", "build@lab", "--mode", "strict"},
+		{"exec-server", "--resident", "--workspace", t.TempDir()},
+		{"exec-server", "--resident", "--workspace", t.TempDir(), "--state-dir", t.TempDir(), "--run-id", "run"},
+		{"exec-server", "--resident", "--workspace", t.TempDir(), "--state-dir", t.TempDir(), "--bound"},
+		{"exec-server", "--resident", "--workspace", t.TempDir(), "--state-dir", t.TempDir(), "--mode", "strict"},
+		{"exec-server", "--workspace", t.TempDir(), "--run-id", "run", "--mode", "none"},
+		{"exec-server", "--workspace", t.TempDir(), "--run-id", "run", "--bound", "--mode", "strict"},
+	} {
+		var output, diagnostic strings.Builder
+		if code := run(args, strings.NewReader(""), &output, &diagnostic); code != exitUsage || output.Len() != 0 || diagnostic.Len() == 0 {
+			t.Fatalf("%v: code=%d, stdout=%q stderr=%q", args, code, output.String(), diagnostic.String())
+		}
+	}
+}
+
+func TestExecServerStreams(test *testing.T) {
+	for _, scenario := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{"exec-server", "--help"}, exitOK},
+		{[]string{"exec-server", "--unknown"}, exitUsage},
+		{[]string{"exec-server", "--bound", "--workspace", test.TempDir(), "--run-id", "run"}, exitRunnerError},
+	} {
+		var output, diagnostic strings.Builder
+		code := run(scenario.args, strings.NewReader(""), &output, &diagnostic)
+		if code != scenario.code || output.Len() != 0 || diagnostic.Len() == 0 {
+			test.Fatalf("%v: code=%d stdout=%q stderr=%q", scenario.args, code, output.String(), diagnostic.String())
+		}
+	}
+}
+
+func TestDoctorTextSDKJobs(t *testing.T) {
+	var output strings.Builder
+	writeDoctorText(&output, &runner.DoctorReport{SDKJobs: runner.SDKJobCapabilities()})
+	for _, field := range []string{"scopes=[command process]", "stdin-pipe=true", "stream-output=true", "pty=false"} {
+		if !strings.Contains(output.String(), field) {
+			t.Errorf("doctor missing %q: %s", field, output.String())
+		}
+	}
+}
+
 func TestReadRequestValidation(t *testing.T) {
 	cases := []struct {
 		name    string

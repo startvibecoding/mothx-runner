@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -42,6 +43,22 @@ func TestDoctorReportsBackendsAndShells(t *testing.T) {
 	}
 	if !strings.Contains(notes.String(), "network") {
 		t.Fatal("doctor must state that the network is not isolated")
+	}
+}
+
+func TestDoctorSDKJobs(t *testing.T) {
+	engine := newTestRunner(t)
+	report, err := engine.Doctor(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs := report.SDKJobs
+	if !slices.Equal(jobs.Scopes, []Scope{ScopeCommand, ScopeProcess}) || !jobs.StdinPipe || !jobs.StreamOutput || !jobs.SeparateStderr || !jobs.Wait || !jobs.Cancel || jobs.PTY {
+		t.Fatalf("unexpected capabilities: %+v", jobs)
+	}
+	jobs.Scopes[0] = ScopeSession
+	if SDKJobCapabilities().Scopes[0] != ScopeCommand {
+		t.Fatal("doctor report mutated the runtime scopes")
 	}
 }
 

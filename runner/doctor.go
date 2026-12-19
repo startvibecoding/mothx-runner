@@ -28,10 +28,28 @@ type ShellCandidateReport struct {
 	Error     string             `json:"error,omitempty"`
 }
 
+type JobCapabilities struct {
+	Scopes         []Scope `json:"scopes"`
+	StdinPipe      bool    `json:"stdinPipe"`
+	StreamOutput   bool    `json:"streamOutput"`
+	SeparateStderr bool    `json:"separateStderr"`
+	Wait           bool    `json:"wait"`
+	Cancel         bool    `json:"cancel"`
+	PTY            bool    `json:"pty"`
+}
+
+func SDKJobCapabilities() JobCapabilities {
+	return JobCapabilities{
+		Scopes: []Scope{ScopeCommand, ScopeProcess}, StdinPipe: true,
+		StreamOutput: true, SeparateStderr: true, Wait: true, Cancel: true,
+	}
+}
+
 // DoctorReport is the diagnostic output of Doctor.
 type DoctorReport struct {
-	GOOS     string `json:"goos"`
-	StateDir string `json:"stateDir"`
+	SDKJobs  JobCapabilities `json:"sdkJobs"`
+	GOOS     string          `json:"goos"`
+	StateDir string          `json:"stateDir"`
 
 	Backends        []BackendReport        `json:"backends"`
 	ShellCandidates []ShellCandidateReport `json:"shellCandidates"`
@@ -67,7 +85,7 @@ func (r *Runner) SweepTasks(olderThan time.Duration) (int, error) {
 // Unlike selection, doctor probes every backend and every shell candidate:
 // its job is to explain the host, not to pick the cheapest path.
 func (r *Runner) Doctor(ctx context.Context) (*DoctorReport, error) {
-	report := &DoctorReport{GOOS: r.opts.GOOS, StateDir: r.opts.StateDir}
+	report := &DoctorReport{GOOS: r.opts.GOOS, StateDir: r.opts.StateDir, SDKJobs: SDKJobCapabilities()}
 
 	chain := r.chain.Candidates()
 	if len(r.chainOverride) > 0 {

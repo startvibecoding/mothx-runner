@@ -40,7 +40,8 @@ type Options struct {
 
 	// Stdin is the child's standard input. nil means an immediately closed
 	// stdin, so interactive commands cannot hang.
-	Stdin io.Reader
+	Stdin    io.Reader
+	Terminal *Terminal
 	// Stdout and Stderr are optional sinks that receive the stream in
 	// addition to the captured copy.
 	Stdout io.Writer
@@ -86,16 +87,17 @@ type Outcome struct {
 
 // Process is a running command.
 type Process struct {
-	cmd      *exec.Cmd
-	opts     Options
-	stdout   *limitedBuffer
-	stderr   *limitedBuffer
-	started  time.Time
-	done     chan struct{}
-	ctx      context.Context
-	cancel   context.CancelFunc
-	cleanup  sync.Once
-	stopOnce sync.Once
+	cmd           *exec.Cmd
+	opts          Options
+	stdout        *limitedBuffer
+	stderr        *limitedBuffer
+	started       time.Time
+	done          chan struct{}
+	ctx           context.Context
+	cancel        context.CancelFunc
+	cleanup       sync.Once
+	stopOnce      sync.Once
+	drainTerminal func()
 
 	mu      sync.Mutex
 	outcome *Outcome
@@ -140,6 +142,10 @@ func Run(ctx context.Context, opts Options) (*Outcome, error) {
 	return proc.Wait(), nil
 }
 
+type Terminal struct {
+	Master, Slave *os.File
+}
+
 // Start launches a process without waiting for it.
 func Start(ctx context.Context, opts Options) (*Process, error) {
 	if len(opts.Argv) == 0 {
@@ -169,6 +175,9 @@ func Start(ctx context.Context, opts Options) (*Process, error) {
 	stderr := newLimitedBuffer(opts.MaxOutput)
 	cmd.Stdout = tee(stdout, opts.Stdout)
 	cmd.Stderr = tee(stderr, opts.Stderr)
+	if term := opts.Terminal; term != nil {
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = term.Slave, term.Slave, term.Slave
+	}
 	cmd.WaitDelay = opts.WaitDelay
 
 	if err := cmd.Start(); err != nil {
@@ -186,6 +195,20 @@ func Start(ctx context.Context, opts Options) (*Process, error) {
 		done:    make(chan struct{}),
 		ctx:     procCtx,
 		cancel:  cancel,
+	}
+	if term := opts.Terminal; term != nil {
+		_ = term.Slave.Close()
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+			_, _ = io.Copy(stdout, term.Master)
+		}()
+		p.drainTerminal = func() {
+			timer := time.AfterFunc(opts.WaitDelay, func() { _ = term.Master.Close() })
+			<-drained
+			timer.Stop()
+			_ = term.Master.Close()
+		}
 	}
 	go p.supervise()
 	return p, nil
@@ -231,6 +254,9 @@ func (p *Process) terminate(waitErr <-chan error, reason model.TermReason) {
 
 func (p *Process) finish(err error, reason model.TermReason) {
 	defer runCleanup(p.opts.Cleanup)
+	if p.drainTerminal != nil {
+		p.drainTerminal()
+	}
 
 	outcome := &Outcome{
 		Reason:          reason,

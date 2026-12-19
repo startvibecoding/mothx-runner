@@ -1,6 +1,9 @@
 package exec
 
-import "sync"
+import (
+	"errors"
+	"sync"
+)
 
 // limitedBuffer captures a stream with a hard cap, keeping the head and the
 // tail of the output.
@@ -91,6 +94,53 @@ func (b *limitedBuffer) Bytes() []byte {
 	out = append(out, b.tail[b.tailPos:]...)
 	out = append(out, b.tail[:b.tailPos]...)
 	return out
+}
+
+type OutputPage struct {
+	Data    []byte
+	Next    int64
+	Dropped int64
+	More    bool
+}
+
+func (buffer *limitedBuffer) page(cursor int64, limit int) (OutputPage, error) {
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	if cursor < 0 || cursor > buffer.written || limit <= 0 {
+		return OutputPage{}, errors.New("invalid output cursor or limit")
+	}
+	page := OutputPage{Next: cursor}
+	headEnd := int64(len(buffer.head))
+	tailStart := buffer.written - int64(buffer.tailLen)
+	if cursor < headEnd {
+		page.Next = cursor + min(headEnd-cursor, int64(limit))
+		page.Data = append(page.Data, buffer.head[cursor:page.Next]...)
+	}
+	if page.Next < tailStart && len(page.Data) == 0 {
+		page.Dropped = tailStart - page.Next
+		page.Next = tailStart
+	}
+	if page.Next >= tailStart && page.Next < buffer.written {
+		start := (buffer.tailPos + len(buffer.tail) - int(buffer.written-page.Next)) % len(buffer.tail)
+		count := min(limit-len(page.Data), int(buffer.written-page.Next))
+		first := min(count, len(buffer.tail)-start)
+		page.Data = append(page.Data, buffer.tail[start:start+first]...)
+		page.Data = append(page.Data, buffer.tail[:count-first]...)
+		page.Next += int64(count)
+	}
+	page.More = page.Next < buffer.written
+	return page, nil
+}
+
+func (process *Process) Output(stream string, cursor int64, limit int) (OutputPage, error) {
+	switch stream {
+	case "stdout":
+		return process.stdout.page(cursor, limit)
+	case "stderr":
+		return process.stderr.page(cursor, limit)
+	default:
+		return OutputPage{}, errors.New("invalid stream")
+	}
 }
 
 // Written returns the number of bytes the stream produced.
